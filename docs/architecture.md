@@ -142,7 +142,7 @@ This controls Worker cron triggers, not the separate GitHub Actions schedules.
 │   │   │   ├── hooks/          # Custom React hooks
 │   │   │   ├── pages/          # Page components (routes) (Timeline, PhotoUsage, PrivacyPolicy,
 │   │   │   │                  # InviteAccept, ...)
-│   │   │   ├── services/       # Business logic services (uploadManager, backgroundSync, ...)
+│   │   │   ├── services/       # Business logic services (uploadManager, nativeUploads, ...)
 │   │   │   ├── utils/          # Utility functions
 │   │   │   ├── rawImageUtils.ts # Client-side RAW (.cr2/.nef/.arw/.dng/...) decoding via libraw-wasm
 │   │   │   ├── imageUtils.ts   # Preview/blur-placeholder generation (Canvas API)

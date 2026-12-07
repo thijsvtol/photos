@@ -23,9 +23,8 @@ import nl.thijsvtol.photos.R;
  *
  * Uses the same "upload_progress" channel as ProgressNotificationPlugin (so the
  * user has one place to mute upload noise), but a FIXED, dedicated notification
- * id — the JS manual-upload path picks a random id per batch, so sharing an id
- * would have the two paths overwriting each other's progress whenever a manual
- * upload happened during a background sync.
+ * id. This engine is the only upload path on Android (folder sync, picked and
+ * shared files alike), so one notification covers everything.
  */
 public class SyncNotifier {
 
@@ -204,7 +203,7 @@ public class SyncNotifier {
         notifyProgress(builder, force);
     }
 
-    private void notifyProgress(NotificationCompat.Builder builder, boolean force) {
+    private synchronized void notifyProgress(NotificationCompat.Builder builder, boolean force) {
         long now = System.currentTimeMillis();
         // Without this the old JS path issued a notification update on every
         // uploaded chunk — thousands of them across a large batch.
@@ -294,8 +293,8 @@ public class SyncNotifier {
      */
     public void showAuthExpired() {
         showSummary(
-            "Sign in to continue syncing",
-            "Your session expired, so folder sync is paused. Open the app to sign in again.",
+            "Sign in to continue uploading",
+            "Your session expired, so uploads are paused. Open the app to sign in again.",
             null
         );
     }

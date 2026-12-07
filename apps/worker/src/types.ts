@@ -22,6 +22,13 @@ export interface Env {
   /** Optional: set to 'debug' to re-enable verbose per-request debug/info
    *  logging (see logger.ts). Unset in production so only WARN+ is logged. */
   LOG_LEVEL?: string;
+  /** Optional R2 S3-API credentials enabling presigned direct-to-R2 uploads
+   *  (see r2Presign.ts). Without them uploads proxy through the Worker. */
+  R2_ACCOUNT_ID?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  /** Defaults to 'photos-storage' (the bucket_name in wrangler.toml). */
+  R2_BUCKET_NAME?: string;
 }
 
 // Database Models
@@ -117,6 +124,8 @@ export interface UploadPartRequest {
 export interface CompleteUploadRequest {
   uploadId: string;
   parts: Array<{ partNumber: number; etag: string }>;
+  /** SHA-256 of the original, computed by the client while the upload ran. */
+  fileHash?: string;
 }
 
 export interface ZipRequest {

@@ -30,9 +30,6 @@ import java.util.Locale;
  */
 public class MediaProbe {
 
-    /** Matches MAX_HASHABLE_SIZE in apps/web/src/imageUtils.ts. */
-    private static final long MAX_HASHABLE_SIZE = 100L * 1024 * 1024;
-
     private static final int HASH_BUFFER_SIZE = 64 * 1024;
 
     /** Matches createPreview() in apps/web/src/imageUtils.ts (1920px, q85). */
@@ -51,31 +48,59 @@ public class MediaProbe {
 
     // ── hashing ──
 
+    /** The run was stopped (or ran out of time) while a file was being hashed. */
+    public static class HashAbortedException extends Exception {
+        public HashAbortedException() {
+            super("Hashing aborted");
+        }
+    }
+
+    /** Lets a long hash notice a stop / the run's deadline. */
+    public interface AbortCheck {
+        boolean shouldAbort();
+    }
+
     /**
      * Streaming SHA-256 of a file's contents, lowercase hex — byte-identical to
      * computeFileHash() in apps/web/src/imageUtils.ts, so photos uploaded by
      * this engine group correctly with web-uploaded ones in
      * GET /admin/photos/duplicates and syncPeopleAcrossDuplicates().
      *
-     * Returns null (never throws) above the size cap or on any read failure —
-     * a missing hash costs duplicate detection for that one photo, it must
-     * never fail the upload.
+     * There is deliberately NO size cap: the digest is fed through a 64KB
+     * buffer, so memory is constant however large the file. (An earlier 100MB
+     * cap was copied from the web's ONE_SHOT_MAX_SIZE, which only separates
+     * WebCrypto from the web's own streaming hasher — it never meant "don't
+     * hash big files". Capping it left large videos with no hash, and so
+     * without server-side duplicate detection.) The cost of a big file is I/O
+     * time, which is why the loop polls {@code abort}.
+     *
+     * Returns null (never throws on I/O) on any read failure — a missing hash
+     * costs duplicate detection for that one photo, it must never fail the upload.
+     *
+     * @throws HashAbortedException if {@code abort} fired; the caller must NOT
+     *         treat that as "unhashable".
      */
-    public String sha256(String uriString, long size) {
-        if (size > MAX_HASHABLE_SIZE) return null;
+    public String sha256(String uriString, long size, AbortCheck abort) throws HashAbortedException {
         try (InputStream in = resolver.openInputStream(Uri.parse(uriString))) {
             if (in == null) return null;
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] buffer = new byte[HASH_BUFFER_SIZE];
             int read;
+            int reads = 0;
             while ((read = in.read(buffer)) != -1) {
                 digest.update(buffer, 0, read);
+                // Every 1MiB: cheap, yet a stop is noticed within a fraction of a second.
+                if ((++reads & 15) == 0 && abort != null && abort.shouldAbort()) {
+                    throw new HashAbortedException();
+                }
             }
             StringBuilder sb = new StringBuilder(64);
             for (byte b : digest.digest()) {
                 sb.append(String.format(Locale.US, "%02x", b));
             }
             return sb.toString();
+        } catch (HashAbortedException e) {
+            throw e;
         } catch (Exception e) {
             return null;
         }
@@ -144,6 +169,42 @@ public class MediaProbe {
             // release them eagerly rather than waiting for the GC to notice.
             if (scaled != null && scaled != decoded) scaled.recycle();
             if (decoded != null) decoded.recycle();
+        }
+    }
+
+    /**
+     * Preview for camera RAW files BitmapFactory can't decode (most of them):
+     * the embedded EXIF thumbnail when the container has one, otherwise a
+     * generic "RAW" card — the same last resort rawImageUtils.ts uses on the
+     * web. Without SOME preview the photo would stay hidden from galleries
+     * (they require preview_complete). The original is stored untouched either
+     * way. Never returns null.
+     */
+    public byte[] createRawFallbackPreview(String uriString) {
+        try (InputStream in = resolver.openInputStream(Uri.parse(uriString))) {
+            if (in != null) {
+                byte[] thumb = new ExifInterface(in).getThumbnailBytes();
+                if (thumb != null && thumb.length > 0) return thumb;
+            }
+        } catch (Exception | OutOfMemoryError e) {
+            // Fall through to the placeholder.
+        }
+
+        Bitmap card = Bitmap.createBitmap(640, 480, Bitmap.Config.ARGB_8888);
+        try {
+            android.graphics.Canvas canvas = new android.graphics.Canvas(card);
+            canvas.drawColor(0xFF1F2937);
+            android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(0xFF9CA3AF);
+            paint.setTextSize(96f);
+            paint.setFakeBoldText(true);
+            paint.setTextAlign(android.graphics.Paint.Align.CENTER);
+            canvas.drawText("RAW", 320f, 240f + 32f, paint);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            card.compress(Bitmap.CompressFormat.JPEG, 90, out);
+            return out.toByteArray();
+        } finally {
+            card.recycle();
         }
     }
 
@@ -239,10 +300,11 @@ public class MediaProbe {
         JSONObject meta = new JSONObject();
         try {
             if (SafScanner.isVideo(mimeType)) {
-                // Videos carry no EXIF; capture time falls back to the file's
-                // mtime, and dimensions/poster are filled in by the web layer
-                // when the photo is next opened.
-                meta.put("captureTime", isoFrom(fallbackMtime));
+                // Videos carry no EXIF. Container metadata (MP4/MOV creation time and
+                // frame size) is read best-effort; capture time otherwise falls back to
+                // the file's mtime, and the poster is filled in by the web layer later.
+                String created = readVideoMetadata(uriString, meta);
+                meta.put("captureTime", created != null ? created : isoFrom(fallbackMtime));
                 return meta;
             }
 
@@ -300,6 +362,58 @@ public class MediaProbe {
     }
 
     /** EXIF dates are "yyyy:MM:dd HH:mm:ss"; the API wants ISO-8601. */
+    /**
+     * Frame size (rotation-corrected, put into {@code meta}) and creation time
+     * (returned as ISO-8601, or null) from the video container. This is what makes
+     * a video shared into the app carry its real capture time: the share cache
+     * copy's mtime is just when it was copied.
+     */
+    private String readVideoMetadata(String uriString, JSONObject meta) {
+        android.media.MediaMetadataRetriever retriever = new android.media.MediaMetadataRetriever();
+        try (android.os.ParcelFileDescriptor pfd = resolver.openFileDescriptor(Uri.parse(uriString), "r")) {
+            if (pfd == null) return null;
+            retriever.setDataSource(pfd.getFileDescriptor());
+
+            int width = parseIntOrZero(retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
+            int height = parseIntOrZero(retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+            int rotation = parseIntOrZero(retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION));
+            if (rotation == 90 || rotation == 270) {
+                int swap = width;
+                width = height;
+                height = swap;
+            }
+            putIfPositive(meta, "width", width);
+            putIfPositive(meta, "height", height);
+
+            // e.g. "20240131T181530.000Z"; unset containers report 1904/1970 epochs.
+            String date = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DATE);
+            if (date != null && date.length() >= 15 && date.charAt(8) == 'T') {
+                int year = parseIntOrZero(date.substring(0, 4));
+                if (year >= 1990) {
+                    return date.substring(0, 4) + "-" + date.substring(4, 6) + "-" + date.substring(6, 8)
+                        + "T" + date.substring(9, 11) + ":" + date.substring(11, 13) + ":" + date.substring(13, 15) + "Z";
+                }
+            }
+        } catch (Exception | OutOfMemoryError e) {
+            // Best-effort.
+        } finally {
+            try {
+                retriever.release();
+            } catch (Exception ignored) {
+                // Nothing to release.
+            }
+        }
+        return null;
+    }
+
+    private static int parseIntOrZero(String value) {
+        try {
+            return value == null ? 0 : Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
     private static String parseExifDate(String exifDate) {
         if (exifDate == null || exifDate.length() < 19) return null;
         try {

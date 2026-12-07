@@ -43,6 +43,7 @@ public class SyncConfig {
     private static final String KEY_LAST_RUN_AT = "lastRunAt";
     private static final String KEY_LAST_ERROR = "lastError";
     private static final String KEY_RUNNING = "running";
+    private static final String KEY_MANUAL_BATCH_START = "manualBatchStart";
     /** Prefixed per tree URI — see getScanWatermark(). */
     private static final String KEY_SCAN_WATERMARK_PREFIX = "scanMtime:";
 
@@ -194,6 +195,22 @@ public class SyncConfig {
 
     public void setScanWatermark(String treeUri, long mtime) {
         prefs.edit().putLong(KEY_SCAN_WATERMARK_PREFIX + treeUri, mtime).apply();
+    }
+
+    // ── manual upload batch ──
+
+    /**
+     * When the current batch of manual uploads began (the moment files were
+     * enqueued while none were active). Settled counts reported to the UI only
+     * cover rows touched since then, so "7 of 10 uploaded" describes THIS batch
+     * rather than every file the user ever picked.
+     */
+    public long getManualBatchStart() {
+        return prefs.getLong(KEY_MANUAL_BATCH_START, 0L);
+    }
+
+    public void setManualBatchStart(long at) {
+        prefs.edit().putLong(KEY_MANUAL_BATCH_START, at).apply();
     }
 
     // ── run status (surfaced by FolderSyncPlugin.getStatus()) ──

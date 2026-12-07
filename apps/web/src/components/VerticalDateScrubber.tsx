@@ -162,7 +162,7 @@ const VerticalDateScrubber: React.FC<VerticalDateScrubberProps> = ({ dates, acti
       {ticks.map(({ index, label }) => (
         <span
           key={index}
-          className="absolute right-2.5 -translate-y-1/2 text-[9px] font-medium text-gray-500 dark:text-gray-400 pointer-events-none whitespace-nowrap"
+          className="hidden sm:block absolute right-2.5 -translate-y-1/2 text-[9px] font-medium text-gray-500 dark:text-gray-400 pointer-events-none whitespace-nowrap"
           style={{ top: `${(index / Math.max(1, dates.length - 1)) * 100}%` }}
         >
           {label}

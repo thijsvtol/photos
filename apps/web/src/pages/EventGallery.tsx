@@ -114,7 +114,9 @@ const EventGallery: React.FC = () => {
   const duplicatePhotoCount = duplicateGroups.reduce((sum, group) => sum + group.length - 1, 0);
 
   // Upload hook for drag-drop
-  const { handleDragOver, handleDragLeave, handleDrop, handleFileInput, queueItems } = useUpload(slug);
+  const {
+    handleDragOver, handleDragLeave, handleDrop, handleFileInput, pickNativeUploads, isNativeUpload, completedIds,
+  } = useUpload(slug);
 
   // Use custom hook for photo selection
   const {
@@ -342,7 +344,7 @@ const EventGallery: React.FC = () => {
 
   useUploadCompletionRefresh(
     authenticated ? slug ?? null : null,
-    queueItems.filter((item) => item.status === 'completed').map((item) => item.id),
+    completedIds,
     loadPhotos
   );
 
@@ -1543,9 +1545,11 @@ const EventGallery: React.FC = () => {
       />
       <Navbar />
       {/* Add padding when photos are selected to account for fixed action bar */}
+      {/* The fixed date scrubber sits on the right edge; reserve room for it so it never
+          covers the header actions or the grid on narrow screens. */}
       <div className={`max-w-[1600px] mx-auto px-3 sm:px-5 lg:px-8 py-4 sm:py-6 flex-grow w-full transition-all ${
         selectedPhotos.size > 0 ? 'pt-16 sm:pt-20' : ''
-      }`}>
+      } ${isMultiDateView ? 'pr-7 sm:pr-8' : ''}`}>
         <div className="mb-4 sm:mb-6">
           <Link to="/events" className="text-blue-600 dark:text-blue-400 hover:text-blue-700 dark:hover:text-blue-300 mb-2 inline-block text-sm font-medium">
             ← Back to Events
@@ -1556,9 +1560,9 @@ const EventGallery: React.FC = () => {
               as three separate full-width rows — this used to eat a lot of vertical space
               before any photos were even visible, especially once the People filter/action-bar
               functionality was added on top. */}
-          <div className="flex justify-between items-start gap-3 mb-3 flex-wrap">
-            <div className="flex-1 min-w-0 flex items-center gap-3 flex-wrap">
-              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-gray-900 dark:text-white">{event?.name}</h1>
+          <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-3 mb-3">
+            <div className="min-w-0 sm:flex-1 flex items-center gap-x-3 gap-y-2 flex-wrap">
+              <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-gray-900 dark:text-white break-words min-w-0 max-w-full">{event?.name}</h1>
               {event && (
                 <span className={`px-2.5 py-0.5 text-xs font-medium rounded-full ${
                   event.requires_password
@@ -1580,7 +1584,7 @@ const EventGallery: React.FC = () => {
               )}
             </div>
             {event && (
-              <div className="flex items-center gap-2 flex-wrap justify-end">
+              <div className="flex items-center gap-2 flex-wrap sm:justify-end">
                 {event.visibility === 'collaborators_only' && collaborators.length > 0 && (
                   <>
                     <CollaboratorAvatars collaborators={collaborators} size={8} showLabel={false} />
@@ -1595,13 +1599,24 @@ const EventGallery: React.FC = () => {
                     one. Ordered by how often each is used (Upload first, Settings last) rather
                     than the previous ad-hoc order/mismatched colors (blue Share, indigo Upload,
                     gray everything else) that looked like a mess of unrelated buttons. */}
-                {canUpload && (
+                {canUpload && (isNativeUpload ? (
+                  // Android app: the native engine does the upload (picker → URIs → WorkManager),
+                  // so there is no <input type=file> and nothing is read into the WebView.
+                  <button
+                    type="button"
+                    onClick={pickNativeUploads}
+                    className="inline-flex items-center gap-2 px-3 py-2 sm:px-4 sm:py-2.5 bg-blue-600 text-white rounded-full hover:bg-blue-700 transition-colors text-sm font-medium cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4 sm:w-5 sm:h-5" />
+                    <span className="hidden sm:inline">Upload</span>
+                  </button>
+                ) : (
                   <label className="inline-flex items-center gap-2 px-3 py-2 sm:px-4 sm:py-2.5 bg-blue-600 text-white rounded-full hover:bg-blue-700 transition-colors text-sm font-medium cursor-pointer">
                     <Upload className="w-4 h-4 sm:w-5 sm:h-5" />
                     <span className="hidden sm:inline">Upload</span>
                     <input type="file" multiple accept="image/jpeg,image/png,video/mp4,video/quicktime,.mov,.cr2,.cr3,.crw,.nef,.nrw,.arw,.srf,.sr2,.dng,.raf,.orf,.rw2,.pef,.ptx,.srw,.raw,.rwl,.erf,.kdc,.dcr,.mrw,.x3f,.3fr,.mef,.mos,.iiq" onChange={handleFileInput} className="hidden" />
                   </label>
-                )}
+                ))}
                 {filteredPhotos.length > 0 && (
                   <CastButton
                     slug={slug!}

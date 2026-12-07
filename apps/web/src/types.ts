@@ -125,6 +125,9 @@ export interface UploadQueueItem {
   uploadId?: string;
   fileType?: string; // MIME type
   parts?: Array<{ partNumber: number; etag: string }>;
+  /** Part size the multipart upload was started with; a resumed upload must reuse it
+   *  because R2 requires every part except the last to be the same size. */
+  partSize?: number;
   captureTime?: string;
   width?: number;
   height?: number;

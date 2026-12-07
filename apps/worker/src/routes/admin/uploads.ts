@@ -7,6 +7,12 @@ import { checkFeature } from '../../features';
 import { isVideoFileType, getStorageExtension } from '../../fileTypeUtils';
 import { isValidFaceInput, EXPECTED_EMBEDDING_LENGTH } from '../../faceValidation';
 import { MAX_SQL_IN_CHUNK, chunkArray } from '../../utils';
+import { isDirectUploadConfigured, presignUploadParts, MAX_PRESIGN_PARTS_PER_REQUEST } from '../../r2Presign';
+
+/** A preview is a downscaled JPEG; this bounds the single-request preview PUT. */
+const MAX_PREVIEW_BYTES = 25 * 1024 * 1024;
+/** R2 multipart uploads allow at most 10,000 parts. */
+const MAX_PART_NUMBER = 10000;
 
 type Variables = {
   user: User;
@@ -112,7 +118,7 @@ app.post('/start', requireUploadPermission, async (c) => {
   const slug = c.req.param('slug')!;
   
   try {
-    const body = await c.req.json<StartUploadRequest & { isPreview?: boolean }>();
+    const body = await c.req.json<StartUploadRequest & { isPreview?: boolean; presignParts?: number }>();
     
     if (!body.photoId || !body.filename) {
       return c.json({ error: 'photoId and filename are required' }, 400);
@@ -220,9 +226,24 @@ app.post('/start', requireUploadPermission, async (c) => {
         .run();
     }
     
+    // Direct-to-R2 uploads: tell the client whether it can PUT parts straight to
+    // R2, and (when it asked via `presignParts`) hand out the first batch of
+    // URLs in this same response so the common small-file case needs no extra
+    // round trip before bytes start flowing.
+    const directUpload = isDirectUploadConfigured(c.env);
+    let urls: Record<number, string> | undefined;
+    if (directUpload && Number.isInteger(body.presignParts) && body.presignParts! > 0) {
+      const count = Math.min(body.presignParts!, MAX_PRESIGN_PARTS_PER_REQUEST);
+      urls = await presignUploadParts(
+        c.env, key, multipartUpload.uploadId, Array.from({ length: count }, (_, i) => i + 1),
+      );
+    }
+
     return c.json({
       uploadId: multipartUpload.uploadId,
       key: multipartUpload.key,
+      directUpload,
+      ...(urls ? { urls } : {}),
     });
   } catch (error) {
     console.error('Error starting upload:', error);
@@ -270,6 +291,104 @@ app.put('/:photoId/parts/:partNumber', requireUploadPermission, async (c) => {
   } catch (error) {
     console.error('Error uploading part:', error);
     return c.json({ error: 'Failed to upload part' }, 500);
+  }
+});
+
+/**
+ * POST /events/:slug/uploads/:photoId/presign
+ * Returns presigned direct-to-R2 PUT URLs for the requested parts of an
+ * in-progress multipart upload. The object key is derived here from the slug,
+ * photo id and file type — never taken from the client — so a caller can only
+ * ever obtain URLs for keys under the event they have upload permission for.
+ * Responds 501 when direct upload isn't configured, which clients treat as
+ * "use the Worker-proxied part route instead".
+ */
+app.post('/:photoId/presign', requireUploadPermission, async (c) => {
+  const slug = c.req.param('slug')!;
+  const photoId = c.req.param('photoId');
+
+  if (!isDirectUploadConfigured(c.env)) {
+    return c.json({ error: 'Direct upload is not configured' }, 501);
+  }
+
+  try {
+    const body = await c.req.json<{
+      uploadId?: string; partNumbers?: unknown; fileType?: string; isPreview?: boolean;
+    }>().catch(() => ({} as { uploadId?: string; partNumbers?: unknown; fileType?: string; isPreview?: boolean }));
+
+    if (!body.uploadId) {
+      return c.json({ error: 'uploadId is required' }, 400);
+    }
+    const partNumbers = body.partNumbers;
+    if (
+      !Array.isArray(partNumbers) ||
+      partNumbers.length === 0 ||
+      partNumbers.length > MAX_PRESIGN_PARTS_PER_REQUEST ||
+      !partNumbers.every((n) => Number.isInteger(n) && n >= 1 && n <= MAX_PART_NUMBER)
+    ) {
+      return c.json({ error: `partNumbers must be 1-${MAX_PRESIGN_PARTS_PER_REQUEST} integers between 1 and ${MAX_PART_NUMBER}` }, 400);
+    }
+
+    const folder = body.isPreview ? 'preview' : 'original';
+    const key = `${folder}/${slug}/${photoId}.${getStorageExtension(body.fileType, folder)}`;
+    const urls = await presignUploadParts(c.env, key, body.uploadId, partNumbers as number[]);
+
+    return c.json({ urls });
+  } catch (error) {
+    console.error('Error presigning upload parts:', error);
+    return c.json({ error: 'Failed to presign upload parts' }, 500);
+  }
+});
+
+/**
+ * PUT /events/:slug/uploads/:photoId/preview
+ * Stores the (small, downscaled) JPEG preview of an image in ONE request and
+ * marks it complete — replacing the start/part/complete multipart dance, which
+ * cost three sequential round trips for a few hundred KB. Idempotent, so a
+ * retried request is harmless.
+ */
+app.put('/:photoId/preview', requireUploadPermission, async (c) => {
+  const slug = c.req.param('slug')!;
+  const photoId = c.req.param('photoId');
+
+  try {
+    const photo = await c.env.DB
+      .prepare(`
+        SELECT p.file_type FROM photos p
+        JOIN events e ON p.event_id = e.id
+        WHERE p.id = ? AND e.slug = ?
+      `)
+      .bind(photoId, slug)
+      .first<{ file_type: string }>();
+    if (!photo) {
+      return c.json({ error: 'Photo not found' }, 404);
+    }
+    if (isVideoFileType(photo.file_type)) {
+      return c.json({ error: 'Videos do not have a separate preview' }, 400);
+    }
+
+    const body = await c.req.arrayBuffer();
+    if (body.byteLength === 0) {
+      return c.json({ error: 'Empty preview body' }, 400);
+    }
+    if (body.byteLength > MAX_PREVIEW_BYTES) {
+      return c.json({ error: 'Preview too large' }, 413);
+    }
+
+    await c.env.PHOTOS_BUCKET.put(
+      `preview/${slug}/${photoId}.${getStorageExtension(photo.file_type, 'preview')}`,
+      body,
+      { httpMetadata: { contentType: 'image/jpeg' } },
+    );
+    await c.env.DB
+      .prepare('UPDATE photos SET preview_complete = 1 WHERE id = ? AND preview_complete = 0')
+      .bind(photoId)
+      .run();
+
+    return c.json({ success: true });
+  } catch (error) {
+    console.error('Error storing preview:', error);
+    return c.json({ error: 'Failed to store preview' }, 500);
   }
 });
 
@@ -428,8 +547,14 @@ app.post('/:photoId/complete', requireUploadPermission, async (c) => {
     // generic "Failed to complete upload" 500, so a buggy/misbehaving client
     // gets a message it can actually act on.
     const upload = c.env.PHOTOS_BUCKET.resumeMultipartUpload(key, body.uploadId);
+    // Presigned (direct) uploads return the raw S3 ETag header, which is quoted;
+    // the Worker-proxied route returns it unquoted. Accept both.
+    const normalizedParts = body.parts.map((p) => ({
+      partNumber: p.partNumber,
+      etag: String(p.etag).replace(/^"|"$/g, ''),
+    }));
     try {
-      await upload.complete(body.parts);
+      await upload.complete(normalizedParts);
     } catch (completeError) {
       console.error('[UPLOAD] R2 multipart complete failed:', completeError);
       const message = completeError instanceof Error ? completeError.message : String(completeError);
@@ -466,6 +591,15 @@ app.post('/:photoId/complete', requireUploadPermission, async (c) => {
         .prepare('UPDATE photos SET upload_complete = 1 WHERE id = ? AND upload_complete = 0')
         .bind(photoId)
         .run();
+      // The client hashes the file while it uploads (instead of blocking the
+      // upload start on it), so the hash arrives here rather than at /start.
+      const completedHash = typeof body.fileHash === 'string' ? body.fileHash.trim().toLowerCase() : '';
+      if (SHA256_HEX.test(completedHash)) {
+        await c.env.DB
+          .prepare('UPDATE photos SET file_hash = ? WHERE id = ? AND file_hash IS NULL')
+          .bind(completedHash, photoId)
+          .run();
+      }
       firstCompletion = result.meta.changes > 0;
     } else {
       // Same idempotent guard as above, applied to the preview flag: a

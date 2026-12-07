@@ -65,6 +65,49 @@ wrangler secret put MAILGUN_DOMAIN
 
 **Note:** If Mailgun is not configured, email-dependent features (collaborators, invite links, upload notifications) will be automatically disabled.
 
+### Optional Fast Uploads (direct-to-R2)
+
+By default every upload part is proxied through the Worker (client → Worker → R2), which caps part
+size and adds a hop. With R2 S3 credentials configured, the web and Android apps upload parts
+**directly to R2 over presigned URLs** (16 MiB parts, several in parallel); the Worker only
+authorises and completes the upload. This is typically several times faster, especially for large
+videos. Without these secrets everything keeps working through the Worker proxy.
+
+1. In the Cloudflare dashboard go to **R2 → Manage R2 API Tokens** and create a token with
+   *Object Read & Write* on your photos bucket. Note the Account ID, Access Key ID and Secret.
+2. Set the secrets:
+
+   ```bash
+   wrangler secret put R2_ACCOUNT_ID
+   wrangler secret put R2_ACCESS_KEY_ID
+   wrangler secret put R2_SECRET_ACCESS_KEY
+   # Only if your bucket is not named "photos-storage":
+   wrangler secret put R2_BUCKET_NAME
+   ```
+
+3. Allow browser uploads by adding a CORS policy to the bucket (`cors.json`), then apply it with
+   `wrangler r2 bucket cors set photos-storage --file cors.json`. Replace the origins with your
+   app's domain (`https://localhost` is the Android app's WebView origin):
+
+   ```json
+   {
+     "rules": [
+       {
+         "allowed": {
+           "origins": ["https://photos.example.com", "https://localhost"],
+           "methods": ["PUT"],
+           "headers": ["*"]
+         },
+         "exposeHeaders": ["ETag"],
+         "maxAgeSeconds": 3600
+       }
+     ]
+   }
+   ```
+
+   `ETag` must be exposed or the browser cannot read the part receipts. If CORS is missing the web
+   app detects it and silently falls back to the Worker proxy.
+
 ### Web App (Frontend) Configuration
 
 The frontend gets its configuration from the backend at runtime. For local development, create `.env` in `apps/web/`:

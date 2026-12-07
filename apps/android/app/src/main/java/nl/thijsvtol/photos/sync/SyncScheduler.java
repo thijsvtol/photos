@@ -10,6 +10,7 @@ import androidx.work.ExistingPeriodicWorkPolicy;
 import androidx.work.ExistingWorkPolicy;
 import androidx.work.NetworkType;
 import androidx.work.OneTimeWorkRequest;
+import androidx.work.OutOfQuotaPolicy;
 import androidx.work.PeriodicWorkRequest;
 import androidx.work.WorkManager;
 
@@ -204,8 +205,36 @@ public class SyncScheduler {
      * batch costs almost nothing now (see runNow()).
      */
     public static void runOnAppOpen(Context context) {
-        Log.i(FolderSyncWorker.TAG, "runOnAppOpen: replacing any existing chain");
+        // A run is already working in this process (typically a manual upload
+        // the user is waiting on): REPLACing it would throw away its in-flight
+        // parts AND demote a foreground run to deferrable work. Unlike the
+        // stale-RUNNING-row case documented above, this flag lives and dies with
+        // the process, so it can be trusted.
+        if (FolderSyncWorker.isRunActive()) {
+            Log.i(FolderSyncWorker.TAG, "runOnAppOpen: a run is already active, leaving it alone");
+            return;
+        }
+        Log.i(FolderSyncWorker.TAG, "runOnAppOpen: replacing any existing chain (promoted if manual uploads are pending)");
         enqueueOneTime(context, false, ExistingWorkPolicy.REPLACE);
+    }
+
+    /**
+     * Runs the upload engine for files the user picked or shared — the only
+     * path that never depends on folder sync being configured.
+     *
+     * User-initiated by definition, so it may hold a foreground service, and it
+     * is EXPEDITED (falling back to a regular job if the quota is spent) so it
+     * starts immediately and keeps the background-start exemption a foreground
+     * service needs when the user has already left the app. It carries no
+     * battery constraint: the user explicitly asked for this upload now.
+     * (Expedited work may not carry a battery constraint or a delay.)
+     *
+     * The caller (FolderSyncPlugin) only invokes this when no suitable run is
+     * already active; otherwise the active run is woken to pick the new rows up.
+     */
+    public static void runManual(Context context) {
+        Log.i(FolderSyncWorker.TAG, "runManual: starting a user-initiated run for manual uploads");
+        enqueueOneTime(context, true, ExistingWorkPolicy.REPLACE, 0, true);
     }
 
     /**
@@ -215,29 +244,82 @@ public class SyncScheduler {
      * work continues in the next run instead. APPEND so this queues behind the
      * current run rather than being dropped as a duplicate.
      *
-     * Continuations are never user-initiated, even when the run that spawned
-     * them was: the user's tap authorises the work they waited for, not an
-     * open-ended chain of foreground services draining the rest of a
+     * Folder-backlog continuations are never user-initiated, even when the run
+     * that spawned them was: the user's tap authorises the work they waited for,
+     * not an open-ended chain of foreground services draining the rest of a
      * multi-thousand-photo backlog. The remaining files still upload, just as
      * deferrable work.
+     *
+     * Continuations for MANUAL uploads are user-initiated: they only exist
+     * while files the user explicitly picked are unfinished, so the chain is
+     * bounded by that selection. {@code delaySeconds} spaces out retries while
+     * offline or waiting out a failed file's backoff.
      */
-    public static void enqueueContinuation(Context context) {
-        enqueueOneTime(context, false, ExistingWorkPolicy.APPEND_OR_REPLACE);
+    public static void enqueueContinuation(Context context, boolean userInitiated, int delaySeconds) {
+        enqueueOneTime(context, userInitiated, ExistingWorkPolicy.APPEND_OR_REPLACE, delaySeconds, false);
     }
 
     private static void enqueueOneTime(Context context, boolean userInitiated, ExistingWorkPolicy policy) {
+        enqueueOneTime(context, userInitiated, policy, 0, false);
+    }
+
+    private static void enqueueOneTime(
+        Context context, boolean userInitiated, ExistingWorkPolicy policy, int delaySeconds, boolean expedited
+    ) {
         Context app = context.getApplicationContext();
         SyncConfig config = new SyncConfig(app);
-        if (!config.isEnabled() || config.getEnabledFolders().isEmpty()) return;
+        boolean folderSync = config.isEnabled() && !config.getEnabledFolders().isEmpty();
+        boolean manualWork = new SyncLedger(app).manualBacklogCount() > 0;
+        if (!folderSync && !manualWork) return;
 
-        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(FolderSyncWorker.class)
-            .setConstraints(constraintsFrom(config))
-            .setInputData(inputData(userInitiated))
+        RunPlan plan = RunPlan.resolve(userInitiated, expedited, delaySeconds, manualWork, policy);
+        Constraints constraints = plan.noConstraints ? Constraints.NONE : constraintsFrom(config);
+
+        OneTimeWorkRequest.Builder builder = new OneTimeWorkRequest.Builder(FolderSyncWorker.class)
+            .setConstraints(constraints)
+            .setInputData(inputData(plan.userInitiated))
             .setBackoffCriteria(BACKOFF_POLICY, 1, TimeUnit.MINUTES)
-            .addTag(UNIQUE_WORK_NAME)
-            .build();
+            .addTag(UNIQUE_WORK_NAME);
+        if (plan.expedited) {
+            builder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST);
+        } else if (plan.delaySeconds > 0) {
+            builder.setInitialDelay(plan.delaySeconds, TimeUnit.SECONDS);
+        }
 
-        WorkManager.getInstance(app).enqueueUniqueWork(ONE_TIME_WORK_NAME, policy, request);
+        WorkManager.getInstance(app).enqueueUniqueWork(ONE_TIME_WORK_NAME, policy, builder.build());
+    }
+
+    /** How a one-time run is actually enqueued, after the manual-upload rules are applied. */
+    static final class RunPlan {
+        final boolean userInitiated;
+        final boolean expedited;
+        final int delaySeconds;
+        final boolean noConstraints;
+
+        private RunPlan(boolean userInitiated, boolean expedited, int delaySeconds, boolean noConstraints) {
+            this.userInitiated = userInitiated;
+            this.expedited = expedited;
+            this.delaySeconds = delaySeconds;
+            this.noConstraints = noConstraints;
+        }
+
+        /**
+         * While manual uploads are unfinished, a request that REPLACEs the chain (app open, "Sync
+         * now", a manual enqueue) must never downgrade it: the picker's return triggers an
+         * app-open request within milliseconds of the expedited manual run being queued, and
+         * replacing that with a deferrable, battery-constrained run would lose the foreground
+         * service and the immediate start. Such a request is therefore promoted to the same
+         * expedited, user-initiated, unconstrained run a manual enqueue creates. Continuations
+         * (APPEND) keep exactly what their caller asked for, including delays.
+         */
+        static RunPlan resolve(
+            boolean userInitiated, boolean expedited, int delaySeconds, boolean manualWork, ExistingWorkPolicy policy
+        ) {
+            if (manualWork && policy == ExistingWorkPolicy.REPLACE) {
+                return new RunPlan(true, true, 0, true);
+            }
+            return new RunPlan(userInitiated, expedited, delaySeconds, manualWork && userInitiated);
+        }
     }
 
     /** Stops the run currently in flight, leaving the schedule intact. */

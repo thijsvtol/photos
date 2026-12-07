@@ -4,7 +4,7 @@ import { Capacitor } from '@capacitor/core';
 import { LocalNotifications } from '@capacitor/local-notifications';
 import App from './App';
 import './index.css';
-import { backgroundSyncService } from './services/backgroundSync';
+import { initNativeUploads } from './services/nativeUploads';
 import { folderSyncService } from './services/folderSync';
 import { MobileAuthService } from './services/mobileAuth';
 import { startFaceDetectionQueue } from './faceDetectionQueue';
@@ -43,9 +43,9 @@ if (Capacitor.isNativePlatform()) {
   // Initialize OAuth deep link handling
   MobileAuthService.initialize();
   
-  backgroundSyncService.initialize().then(() => {
-    backgroundSyncService.startBackgroundSync();
-    
+  // Uploads on Android run in the native engine (see services/nativeUploads.ts): this asks for
+  // the notification permission and has the engine drain/scan on launch and on every resume.
+  initNativeUploads().then(() => {
     // Listen for notification actions (taps)
     LocalNotifications.addListener('localNotificationActionPerformed', (notification) => {
       console.log('[Notification] Action performed:', notification);
@@ -66,12 +66,8 @@ if (Capacitor.isNativePlatform()) {
   // Hands the configured folder→event mapping and the API base URL to the
   // native sync engine, and (re)schedules its periodic WorkManager job.
   //
-  // This used to ALSO kick off a folder scan here, which raced the one
-  // backgroundSyncService.initialize() started: neither had written
-  // lastSyncTime yet, so both scans saw the same "new" files and each queued
-  // the entire folder — an instant duplicate of every photo. The scan is now
-  // requested in exactly one place (backgroundSync's requestFolderScan), and
-  // WorkManager's unique-work name makes overlapping runs impossible anyway.
+  // This does NOT kick a scan itself: initNativeUploads() above requests the single
+  // launch/resume run (WorkManager's unique-work name makes overlapping runs impossible anyway).
   folderSyncService.initialize().catch((err) => {
     console.warn('Folder sync initialization failed:', err);
   });

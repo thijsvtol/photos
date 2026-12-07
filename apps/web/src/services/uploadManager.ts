@@ -6,11 +6,13 @@
  * React components subscribe to state changes via the listener pattern.
  */
 import { ulid } from 'ulid';
-import { Capacitor } from '@capacitor/core';
 import ExifReader from 'exifreader';
-import axios from 'axios';
-import { startUpload, uploadPart, completeUpload, cancelUpload as cancelUploadApi, uploadVideoPoster } from '../api';
-import { addToQueue, updateQueueItem, getQueueItem, getQueueItems, getPendingUploads, removeFromQueue, clearCompletedUploads } from '../uploadQueue';
+import { completeUpload, cancelUpload as cancelUploadApi, uploadVideoPoster } from '../api';
+import {
+  uploadOriginalParts, uploadPreviewWithRetries, isNonRetryableUploadError, UploadAbortedError,
+  type UploadSession,
+} from './multipartUploader';
+import { addManyToQueue, updateQueueItem, getQueueItem, getQueueItems, getPendingUploads, removeFromQueue, clearCompletedUploads } from '../uploadQueue';
 import { createPreview, computeFileHash } from '../imageUtils';
 import { isRawFile, isRawFileType, getRawFileType, createRawPreview, createRawPlaceholder } from '../rawImageUtils';
 import { extractMp4CreationTime, isVideoFile, normalizeVideoFileType, captureVideoPoster } from '../utils/videoMetadata';
@@ -27,58 +29,18 @@ export function isSupportedImageType(file: File): boolean {
   return file.type === 'image/jpeg' || file.type === 'image/png';
 }
 
-/**
- * HTTP status codes that indicate the request itself is invalid/rejected
- * rather than a transient network/server problem — retrying the exact same
- * chunk won't help. Everything else (network errors with no response,
- * timeouts, 5xx, 429 rate limiting) is treated as retryable.
- */
-const HTTP_BAD_REQUEST = 400;
-const HTTP_UNAUTHORIZED = 401;
-const HTTP_FORBIDDEN = 403;
-const HTTP_NOT_FOUND = 404; // upload session gone/expired
-const HTTP_PAYLOAD_TOO_LARGE = 413;
-const HTTP_UNPROCESSABLE_ENTITY = 422;
-const NON_RETRYABLE_STATUS_CODES = new Set([
-  HTTP_BAD_REQUEST,
-  HTTP_UNAUTHORIZED,
-  HTTP_FORBIDDEN,
-  HTTP_NOT_FOUND,
-  HTTP_PAYLOAD_TOO_LARGE,
-  HTTP_UNPROCESSABLE_ENTITY,
-]);
+export { isNonRetryableUploadError };
 
-export function isNonRetryableUploadError(err: unknown): boolean {
-  if (axios.isAxiosError(err)) {
-    const status = err.response?.status;
-    return status !== undefined && NON_RETRYABLE_STATUS_CODES.has(status);
-  }
-  return false;
-}
+/** Files larger than this are kept only in memory (not copied into IndexedDB): copying a
+ *  multi-GB video into IndexedDB before the upload even starts is slow and a common cause of
+ *  crashes/quota errors. Such uploads can't survive a page reload and must be re-selected. */
+const PERSIST_FILE_MAX_BYTES = 32 * 1024 * 1024;
 
-const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB for images
-const VIDEO_CHUNK_SIZE = 10 * 1024 * 1024; // base 10MB for videos — fewer round-trips
-// R2's multipart upload API caps a single object at 10,000 parts. A flat 10MB
-// video chunk size hits that ceiling at just 100GB (10,000 * 10MB), leaving no
-// margin for supporting the large (up to ~100GB) video uploads this app needs
-// to handle. Scale the chunk size up for large files so the part count stays
-// well under the limit, while capping the per-request chunk size well below
-// a Cloudflare Worker's ~128MB memory limit — the worker buffers each part's
-// body into memory via `c.req.arrayBuffer()` before forwarding it to R2, so a
-// too-large chunk would crash the Worker outright, not just be slow.
-const VIDEO_CHUNK_TARGET_MAX_PARTS = 2000; // stay well under R2's 10,000-part ceiling
-const VIDEO_CHUNK_MAX_SIZE = 64 * 1024 * 1024; // 64MB cap per part (well under Workers' 128MB memory limit)
-function computeVideoChunkSize(fileSize: number): number {
-  const sizeAtBaseChunking = VIDEO_CHUNK_SIZE * VIDEO_CHUNK_TARGET_MAX_PARTS; // ~19.5GB
-  if (fileSize <= sizeAtBaseChunking) return VIDEO_CHUNK_SIZE;
-  const scaled = Math.ceil(fileSize / VIDEO_CHUNK_TARGET_MAX_PARTS);
-  return Math.min(scaled, VIDEO_CHUNK_MAX_SIZE);
-}
-const PARALLEL_CHUNKS = 4; // Upload up to 4 chunks simultaneously
-const MAX_CHUNK_RETRIES = 3;
-const CHUNK_RETRY_DELAY = 2000;
-// Whole-file auto-retry limit (distinct from MAX_CHUNK_RETRIES, which only
-// covers a single chunk's HTTP retries). Once an item's `retries` count
+/** Minimum gap between UI progress updates per file (progress events fire many times a second). */
+const PROGRESS_UPDATE_INTERVAL_MS = 250;
+
+// Whole-file auto-retry limit (distinct from the per-part retries inside
+// multipartUploader.ts, which only cover a single part's HTTP retries). Once an item's `retries` count
 // reaches this, resumeAll() stops auto-retrying it — only a manual
 // "Retry"/"Retry all" click will try again — so a permanently-broken upload
 // isn't hammered forever.
@@ -86,8 +48,8 @@ export const MAX_RETRIES = 5;
 const RETRY_BACKOFF_BASE_MS = 2000;
 // Cap how many files are uploaded at once on the web (foreground) path.
 // Without this, selecting many/large files (photos + videos) fires off an
-// unbounded number of concurrent uploads, each already doing up to
-// PARALLEL_CHUNKS simultaneous chunk requests — this floods the browser's
+// unbounded number of concurrent uploads, each already doing several
+// simultaneous part requests — this floods the browser's
 // connection pool and often exhausts memory (each file is fully read for
 // EXIF/preview/video-metadata extraction), causing large batches to fail.
 //
@@ -97,8 +59,8 @@ const RETRY_BACKOFF_BASE_MS = 2000;
 // constrained pipe. Falls back to a safe default of 3 when the Network
 // Information API isn't available (e.g. Safari/iOS).
 const MIN_CONCURRENT_UPLOADS = 2;
-const DEFAULT_CONCURRENT_UPLOADS = 3;
-const MAX_CONCURRENT_UPLOADS_FAST = 6;
+const DEFAULT_CONCURRENT_UPLOADS = 4;
+const MAX_CONCURRENT_UPLOADS_FAST = 8;
 
 interface NetworkInformationLike {
   effectiveType?: '2g' | '3g' | '4g' | 'slow-2g';
@@ -142,7 +104,10 @@ export type UploadManagerListener = (items: UploadQueueItem[]) => void;
 class UploadManager {
   private items: Map<string, UploadQueueItem> = new Map();
   private processing = new Set<string>();
-  private cancelled = new Set<string>();
+  /** Aborts an in-flight upload's requests immediately when it is cancelled. */
+  private controllers = new Map<string, AbortController>();
+  /** Serialises background IndexedDB blob persistence so it never competes with uploads. */
+  private persistChain: Promise<void> = Promise.resolve();
   private listeners = new Set<UploadManagerListener>();
   private initialised = false;
   /** Files waiting for a processing slot (see MAX_CONCURRENT_UPLOADS). */
@@ -203,6 +168,19 @@ class UploadManager {
         // Don't reload completed items from previous sessions —
         // they cause ghost "X uploads complete" notifications.
         if (item.status === 'completed') continue;
+        if (!item.file) {
+          // Large files are never copied into IndexedDB (see PERSIST_FILE_MAX_BYTES), so after a
+          // reload there's nothing left to upload — surface that instead of retrying forever.
+          const lost: UploadQueueItem = {
+            ...item,
+            status: 'failed',
+            retries: MAX_RETRIES,
+            error: 'This file is no longer available after a reload — please select it again.',
+          };
+          this.items.set(item.id, lost);
+          void updateQueueItem(item.id, { status: 'failed', retries: MAX_RETRIES, error: lost.error });
+          continue;
+        }
         this.items.set(item.id, item);
       }
       // Purge stale completed items from IndexedDB
@@ -227,14 +205,9 @@ class UploadManager {
     getNetworkInformation()?.addEventListener?.('change', () => this.pumpQueue());
   }
 
-  /** Add files and start uploading.
-   *
-   *  On native, manual uploads reuse the same background-sync + notification
-   *  pipeline that folder sync uses: items are enqueued and then handed to
-   *  backgroundSyncService, which shows the persistent progress notification,
-   *  survives app-close (BackgroundTask.beforeExit), and resumes on relaunch.
-   *  On web there is no such pipeline, so we process in the foreground and let
-   *  the GlobalUploadIndicator render live progress. */
+  /** Add files and start uploading in the foreground (web, and the fallback on native —
+   *  the Android app hands manual/shared uploads to its native engine instead, see
+   *  nativeUploads.ts). Progress is rendered live by the GlobalUploadIndicator. */
   async addFiles(slug: string, files: FileList | File[]): Promise<{ rejected: RejectedUploadFile[] }> {
     const supportedFiles: File[] = [];
     const rejected: RejectedUploadFile[] = [];
@@ -283,36 +256,23 @@ class UploadManager {
         photoId,
       };
 
-      await addToQueue(item);
       this.items.set(id, item);
       enqueued.push(item);
     }
 
     this.notify();
 
-    if (Capacitor.isNativePlatform()) {
-      // Delegate to the background-sync pipeline (progress notifications,
-      // survives app-close, resumes on relaunch) — same as folder sync.
-      // Dynamic import avoids a circular dependency: backgroundSync.ts imports
-      // this module (uploadManager) at the top level, so importing it back
-      // statically here would create an import cycle.
-      try {
-        const { backgroundSyncService } = await import('./backgroundSync');
-        await backgroundSyncService.syncNow();
-        // Reconcile in-memory state (GlobalUploadIndicator) with the final
-        // statuses the background pipeline wrote to IndexedDB.
-        const latest = await getQueueItems();
-        for (const it of latest) {
-          if (this.items.has(it.id)) this.items.set(it.id, it);
-        }
-        this.notify();
-      } catch (err) {
-        console.error('[UploadManager] background sync delegation failed, falling back to foreground:', err);
-        for (const item of enqueued) this.enqueueUpload(item);
-      }
-    } else {
-      for (const item of enqueued) this.enqueueUpload(item);
-    }
+    // Persist metadata rows in one bulk write and start uploading right away. The file bytes
+    // themselves are copied into IndexedDB (so small uploads survive a reload) in the background,
+    // never before the upload starts — awaiting a copy of every selected file first is what made
+    // large selections take ages to begin.
+    void addManyToQueue(enqueued.map((item) => ({ ...item, file: undefined as unknown as File })))
+      .then(() => {
+        for (const item of enqueued) this.persistFileInBackground(item.id, item.file);
+      })
+      .catch((err) => console.warn('[UploadManager] Failed to persist upload queue:', err));
+
+    for (const item of enqueued) this.enqueueUpload(item);
 
     return { rejected };
   }
@@ -361,10 +321,8 @@ class UploadManager {
     const item = this.items.get(itemId);
     if (!item) return;
 
-    if (item.status === 'uploading') {
-      // Ask the in-flight chunk loop to stop after its current batch.
-      this.cancelled.add(itemId);
-    }
+    // Abort in-flight requests right away instead of waiting for the current batch.
+    this.controllers.get(itemId)?.abort();
 
     this.items.delete(itemId);
     removeFromQueue(itemId);
@@ -407,7 +365,6 @@ class UploadManager {
   private async resumeAll() {
     try {
       const pending = await getPendingUploads();
-      const isNative = Capacitor.isNativePlatform();
       for (const item of pending) {
         // Skip items that are currently being processed to avoid overwriting live progress
         if (this.processing.has(item.id)) continue;
@@ -425,14 +382,6 @@ class UploadManager {
 
         this.items.set(item.id, item);
 
-        // On native, DON'T drive uploads through this manager's foreground
-        // path (processUpload) — it runs without UploadForegroundService, so a
-        // screen-lock mid-resume aborts in-flight chunks with generic network
-        // errors. Just populate the in-memory map here (so the UI shows the
-        // items) and let backgroundSyncService run the actual uploads under the
-        // foreground service after the loop — the same path addFiles() uses.
-        if (isNative) continue;
-
         if (item.status === 'pending') {
           this.enqueueUpload(item);
         } else if (item.status === 'failed' && this.shouldAutoRetry(item)) {
@@ -440,20 +389,6 @@ class UploadManager {
         }
       }
       this.notify();
-
-      if (isNative && pending.length > 0) {
-        // Dynamic import avoids the import cycle (backgroundSync imports this
-        // module at the top level), same as addFiles().
-        const { backgroundSyncService } = await import('./backgroundSync');
-        await backgroundSyncService.syncNow();
-        // Reconcile in-memory state with the statuses the background pipeline
-        // wrote to IndexedDB.
-        const latest = await getQueueItems();
-        for (const it of latest) {
-          if (this.items.has(it.id)) this.items.set(it.id, it);
-        }
-        this.notify();
-      }
     } catch (err) {
       console.error('[UploadManager] resumeAll failed:', err);
     }
@@ -508,6 +443,7 @@ class UploadManager {
 
   /** Queue an item for processing, respecting the adaptive concurrency cap. */
   private enqueueUpload(item: UploadQueueItem) {
+    if (this.processing.has(item.id) || this.uploadQueue.some((queued) => queued.id === item.id)) return;
     if (this.processing.size < getAdaptiveConcurrency()) {
       this.processUpload(item);
     } else {
@@ -525,16 +461,20 @@ class UploadManager {
 
   private async processUpload(item: UploadQueueItem) {
     if (this.processing.has(item.id)) return;
-    if (this.cancelled.has(item.id)) { this.cancelled.delete(item.id); return; }
+    // Cancelled (removed) or already finished while waiting in the queue.
+    const tracked = this.items.get(item.id);
+    if (!tracked || tracked.status === 'completed') return;
+    // Prefer the tracked copy: the queued one can be stale (e.g. missing a resume session).
+    item = tracked;
     this.processing.add(item.id);
+    const controller = new AbortController();
+    this.controllers.set(item.id, controller);
+    const { signal } = controller;
 
-    // Hoisted so the catch block below can abort the in-progress R2
-    // multipart upload (if any) when giving up permanently. originalDone
-    // tracks whether the *original* file's multipart upload has already been
-    // completed (server-side), so we never clear uploadId/parts — and never
-    // try to abort an already-finished upload — once only the preview
-    // remains, which would otherwise force a wasteful full re-upload later.
-    let currentUploadId: string | undefined = item.uploadId;
+    // Hoisted so the catch block below can tell whether the *original* file's
+    // multipart upload already completed (server-side): once only the preview
+    // remains we must never abort/clear the upload session, which would force a
+    // wasteful full re-upload later.
     let originalDone = false;
 
     try {
@@ -548,8 +488,8 @@ class UploadManager {
         await updateQueueItem(item.id, { photoId });
       }
 
-      // Infer fileType from the File object if not set (folder-sync items) — normalized so a
-      // stray 'video/quicktime' (or similar) that slipped through some other enqueue path never
+      // Infer fileType from the File object if not set — normalized so a stray
+      // 'video/quicktime' (or similar) that slipped through some other enqueue path never
       // reaches the backend, which only understands 'video/mp4' for video (see
       // normalizeVideoFileType()'s doc comment in utils/videoMetadata.ts).
       const fileType = item.fileType || normalizeVideoFileType(item.file.type, item.file.name) || 'image/jpeg';
@@ -560,7 +500,7 @@ class UploadManager {
 
       const isVideo = fileType === 'video/mp4';
 
-      // Extract metadata on-the-fly if not already present (folder-sync items)
+      // Extract metadata on-the-fly if not already present
       let exifData: Partial<UploadQueueItem> = {};
       if (isVideo) {
         // Capture time (if missing)
@@ -592,192 +532,186 @@ class UploadManager {
         await updateQueueItem(item.id, exifData);
       }
 
-      // Compute a content hash for duplicate detection — for photos AND videos. computeFileHash
-      // streams large files (videos) instead of buffering them, so this no longer risks the
-      // out-of-memory crash that once justified skipping video. Cached on the item so a retry
-      // never re-hashes the same file.
-      let fileHash = item.fileHash;
-      if (!fileHash) {
-        fileHash = await computeFileHash(item.file);
-        if (fileHash) {
-          this.updateItem(item.id, { fileHash });
-          await updateQueueItem(item.id, { fileHash });
-        }
-      }
+      const merged = { ...item, photoId, fileType, ...exifData };
 
-      const merged = { ...item, photoId, fileType, fileHash, ...exifData };
+      // The content hash (duplicate detection) and the image preview are both
+      // CPU/IO work that used to run BEFORE the first byte was sent. They now run
+      // alongside the upload: the hash is sent with /complete and the preview is
+      // uploaded as soon as it's ready. computeFileHash streams large files, so
+      // hashing a video never buffers it.
+      const hashPromise: Promise<string | undefined> = item.fileHash
+        ? Promise.resolve(item.fileHash)
+        : computeFileHash(item.file);
+      const previewPromise: Promise<Blob> | null = isVideo
+        ? null
+        : // Browsers/canvas can't decode RAW containers directly, so RAW files get a
+          // dedicated WASM decode path (falls back to a generic placeholder
+          // internally if decoding fails — never throws).
+          (isRawFileType(fileType)
+            ? createRawPreview(item.file).catch(() => createRawPlaceholder())
+            : createPreview(item.file));
+      previewPromise?.catch(() => { /* surfaced when awaited below */ });
 
-      let previewBlob: Blob | null = null;
-      if (!isVideo) {
-        // Browsers/canvas can't decode RAW containers directly, so RAW files
-        // get a dedicated WASM decode path (falls back to a generic
-        // placeholder internally if decoding fails — never throws).
-        previewBlob = isRawFileType(fileType)
-          ? await createRawPreview(item.file).catch(() => createRawPlaceholder())
-          : await createPreview(item.file);
-      }
-
-      const chunkSize = isVideo ? computeVideoChunkSize(item.file.size) : CHUNK_SIZE;
-      const totalParts = Math.ceil(item.file.size / chunkSize);
-      const originalProgressMax = isVideo ? 100 : 80;
-
-      const startOriginalUpload = () => startUpload(
-        merged.eventSlug, photoId, item.file.name,
-        merged.captureTime, merged.width, merged.height, merged.iso,
-        merged.aperture, merged.shutterSpeed, merged.focalLength,
-        merged.cameraMake, merged.cameraModel, merged.lensModel,
-        merged.latitude, merged.longitude, merged.blurPlaceholder,
-        false, fileType, merged.fileHash,
-      );
+      // The original finishing is worth 90% for images (the preview is the last
+      // 10%) and 100% for videos, which have no separate preview.
+      const originalWeight = isVideo ? 100 : 90;
+      let originalPercent = item.phase === 'preview' && !isVideo ? originalWeight : 0;
+      let previewDone = false;
+      let lastPublish = 0;
+      const publishProgress = (force = false) => {
+        const now = Date.now();
+        if (!force && now - lastPublish < PROGRESS_UPDATE_INTERVAL_MS) return;
+        lastPublish = now;
+        const progress = Math.min(99, originalPercent + (previewDone ? 100 - originalWeight : 0));
+        // Never move backwards (a resumed upload re-reports its finished parts first).
+        if (progress > (this.items.get(item.id)?.progress ?? 0)) this.updateItem(item.id, { progress });
+      };
 
       // Once the original file has already fully uploaded (a previous attempt
       // got as far as completeUpload but then failed during the preview
       // upload), skip re-uploading the original entirely — only the preview
       // is missing.
-      const originalAlreadyUploaded = !isVideo && item.progress >= originalProgressMax && item.uploadId !== undefined;
+      const originalAlreadyUploaded = !isVideo && item.phase === 'preview' && item.uploadId !== undefined;
       if (originalAlreadyUploaded) originalDone = true;
 
-      if (!originalAlreadyUploaded) {
-        // Resume support: if a previous attempt already uploaded some chunks
-        // (uploadId + parts persisted from before a failure/interruption),
-        // reuse that same R2 multipart upload and only send the chunks that
-        // are still missing, instead of discarding that progress and
-        // re-uploading the whole file from 0%.
-        let uploadId = item.uploadId;
-        let partsCompleted: Array<{ partNumber: number; etag: string }> =
-          item.progress < originalProgressMax ? [...(item.parts || [])] : [];
-        let resuming = !!uploadId && partsCompleted.length > 0 && partsCompleted.length < totalParts;
+      // The photo row is created by /start; the preview PUT needs it to exist.
+      let markStarted: () => void = () => {};
+      const photoRowExists = new Promise<void>((resolve) => { markStarted = resolve; });
+      if (originalAlreadyUploaded || (item.uploadId && (item.parts?.length ?? 0) > 0)) markStarted();
 
-        if (!resuming) {
-          partsCompleted = [];
-          const started = await startOriginalUpload();
-          uploadId = started.uploadId;
-          currentUploadId = uploadId;
-          await updateQueueItem(item.id, { uploadId, parts: [] });
+      const originalTask = (async () => {
+        if (originalAlreadyUploaded) return;
+
+        const resume: UploadSession | undefined =
+          item.uploadId && item.partSize && (item.parts?.length ?? 0) > 0
+            ? { uploadId: item.uploadId, partSize: item.partSize, parts: [...(item.parts || [])] }
+            : undefined;
+
+        const session = await uploadOriginalParts({
+          eventSlug: item.eventSlug,
+          photoId,
+          file: item.file,
+          fileType,
+          isVideo,
+          metadata: {
+            filename: item.file.name,
+            captureTime: merged.captureTime, width: merged.width, height: merged.height,
+            iso: merged.iso, aperture: merged.aperture, shutterSpeed: merged.shutterSpeed,
+            focalLength: merged.focalLength, cameraMake: merged.cameraMake,
+            cameraModel: merged.cameraModel, lensModel: merged.lensModel,
+            latitude: merged.latitude, longitude: merged.longitude,
+            blurPlaceholder: merged.blurPlaceholder,
+          },
+          resume,
+          signal,
+          onSession: async (s) => {
+            markStarted();
+            const persisted = { uploadId: s.uploadId, partSize: s.partSize, parts: s.parts };
+            this.updateItem(item.id, persisted);
+            await updateQueueItem(item.id, persisted);
+          },
+          onProgress: (fraction) => {
+            originalPercent = Math.round(fraction * originalWeight);
+            publishProgress();
+          },
+        });
+
+        const fileHash = await hashPromise;
+        if (fileHash) {
+          this.updateItem(item.id, { fileHash });
+          await updateQueueItem(item.id, { fileHash });
         }
-
-        const uploadRemainingParts = async (): Promise<boolean> => {
-          const completedPartNumbers = new Set(partsCompleted.map(p => p.partNumber));
-          let completedChunks = partsCompleted.length;
-          const remaining: number[] = [];
-          for (let n = 1; n <= totalParts; n++) {
-            if (!completedPartNumbers.has(n)) remaining.push(n);
-          }
-
-          // Upload chunks in parallel batches for speed
-          for (let batchStart = 0; batchStart < remaining.length; batchStart += PARALLEL_CHUNKS) {
-            const batchNumbers = remaining.slice(batchStart, batchStart + PARALLEL_CHUNKS);
-            const batch = batchNumbers.map(partNumber => {
-              const start = (partNumber - 1) * chunkSize;
-              const end = Math.min(start + chunkSize, item.file.size);
-              const chunk = item.file.slice(start, end);
-              return this.uploadChunkWithRetry(
-                item.eventSlug, photoId, uploadId!, partNumber, chunk, false, fileType,
-              ).then(({ etag }) => ({ partNumber, etag }));
-            });
-
-            const results = await Promise.all(batch);
-            partsCompleted.push(...results);
-            completedChunks += results.length;
-
-            // Check for cancellation between batches
-            if (this.cancelled.has(item.id)) {
-              this.cancelled.delete(item.id);
-              this.processing.delete(item.id);
-              return false;
-            }
-
-            const progress = Math.round((completedChunks / totalParts) * originalProgressMax);
-            this.updateItem(item.id, { progress, parts: [...partsCompleted] });
-            await updateQueueItem(item.id, { progress, parts: [...partsCompleted] });
-          }
-          return true;
-        };
-
-        let notCancelled: boolean;
-        try {
-          notCancelled = await uploadRemainingParts();
-        } catch (err) {
-          if (!resuming) throw err;
-          // The resumed multipart upload may have expired or been aborted
-          // server-side — fall back to a brand-new upload and retry once
-          // from scratch rather than getting stuck retrying forever.
-          partsCompleted = [];
-          const started = await startOriginalUpload();
-          uploadId = started.uploadId;
-          currentUploadId = uploadId;
-          await updateQueueItem(item.id, { uploadId, parts: [] });
-          notCancelled = await uploadRemainingParts();
-        }
-        if (!notCancelled) return;
-
-        // Sort parts by partNumber for completeUpload (R2 requires ordered parts)
-        partsCompleted.sort((a, b) => a.partNumber - b.partNumber);
-
-        await completeUpload(item.eventSlug, photoId, uploadId!, partsCompleted);
+        await completeUpload(item.eventSlug, photoId, session.uploadId, session.parts, false, fileHash);
         originalDone = true;
+        originalPercent = originalWeight;
+        publishProgress(true);
+      })();
+
+      const previewTask = previewPromise
+        ? (async () => {
+            const previewBlob = await previewPromise;
+            await photoRowExists;
+            await uploadPreviewWithRetries(item.eventSlug, photoId, previewBlob, signal);
+            previewDone = true;
+            publishProgress(true);
+          })()
+        : Promise.resolve();
+
+      // Wait for BOTH to settle before deciding the outcome, so a failure in one never
+      // leaves the other running unobserved (and unhandled) in the background.
+      const [originalResult, previewResult] = await Promise.allSettled([originalTask, previewTask]);
+      if (originalResult.status === 'rejected') {
+        markStarted(); // unblock a preview still waiting on a /start that will never happen
+        throw originalResult.reason;
+      }
+      if (previewResult.status === 'rejected') {
+        // Keep the original's session so a retry only redoes the (small) preview.
+        this.updateItem(item.id, { phase: 'preview' });
+        await updateQueueItem(item.id, { phase: 'preview' });
+        throw previewResult.reason;
       }
 
+      this.updateItem(item.id, { status: 'completed', progress: 100 });
+      await updateQueueItem(item.id, { status: 'completed', progress: 100 });
       if (isVideo) {
-        this.updateItem(item.id, { status: 'completed', progress: 100 });
-        await updateQueueItem(item.id, { status: 'completed', progress: 100 });
         // Best-effort: capture and upload a poster (cover) image so the video has a fast
         // gallery thumbnail immediately, instead of waiting for the nightly ffmpeg job. Never
         // fatal — the nightly job is the reliable fallback if capture/upload fails here.
         void this.uploadVideoPosterBestEffort(item.eventSlug, photoId, item.file);
-      } else {
-        if (!originalAlreadyUploaded) {
-          this.updateItem(item.id, { progress: 85 });
-          await updateQueueItem(item.id, { progress: 85 });
-        }
-        // Distinct phase so the UI can label this step ("Uploading preview…")
-        // instead of it looking like the upload silently restarted.
-        this.updateItem(item.id, { phase: 'preview' });
-        await updateQueueItem(item.id, { phase: 'preview' });
-        await this.uploadPreview(item.eventSlug, photoId, previewBlob!);
-        this.updateItem(item.id, { status: 'completed', progress: 100 });
-        await updateQueueItem(item.id, { status: 'completed', progress: 100 });
       }
     } catch (err) {
+      // Cancelled by the user: the item was already removed from the queue.
+      if (err instanceof UploadAbortedError || signal.aborted) return;
+
       const currentRetries = ((this.items.get(item.id)?.retries) || 0) + 1;
       const errorMsg = err instanceof Error ? err.message : String(err);
-      const giveUp = currentRetries >= MAX_RETRIES;
+      // A request the server will never accept (or an expired session) is pointless to retry.
+      const giveUp = currentRetries >= MAX_RETRIES || isNonRetryableUploadError(err);
       const updates: Partial<UploadQueueItem> = {
         status: 'failed' as const,
         error: giveUp
-          ? `Upload failed after ${MAX_RETRIES} attempts: ${errorMsg}`
+          ? `Upload failed after ${currentRetries} attempt${currentRetries === 1 ? '' : 's'}: ${errorMsg}`
           : `Upload failed: ${errorMsg}`,
-        retries: currentRetries,
+        retries: giveUp ? Math.max(currentRetries, MAX_RETRIES) : currentRetries,
         lastRetryTime: Date.now(),
       };
 
-      if (giveUp) {
-        // Permanently giving up (past MAX_RETRIES) — best-effort abort the
-        // orphaned R2 multipart upload now rather than leaving it (and its
-        // uploaded parts) to linger in R2 indefinitely. Only do this (and
-        // clear uploadId/parts) if the *original* file's upload never
-        // finished — if only the preview upload is failing, uploadId/parts
-        // must be preserved so a later retry doesn't wastefully re-upload
-        // the original from scratch.
-        if (!originalDone) {
-          const photoId = this.items.get(item.id)?.photoId;
-          const fileType = this.items.get(item.id)?.fileType;
-          if (photoId && currentUploadId) {
-            cancelUploadApi(item.eventSlug, photoId, { uploadId: currentUploadId, fileType }).catch(cleanupErr => {
-              console.warn('[UploadManager] Failed to abort orphaned multipart upload:', cleanupErr);
-            });
-          }
-          updates.uploadId = undefined;
-          updates.parts = [];
+      if (giveUp && !originalDone) {
+        // Permanently giving up — best-effort abort the orphaned R2 multipart
+        // upload now rather than leaving it (and its uploaded parts) to linger.
+        const tracked = this.items.get(item.id);
+        if (tracked?.photoId && tracked.uploadId) {
+          cancelUploadApi(item.eventSlug, tracked.photoId, { uploadId: tracked.uploadId, fileType: tracked.fileType }).catch(cleanupErr => {
+            console.warn('[UploadManager] Failed to abort orphaned multipart upload:', cleanupErr);
+          });
         }
+        updates.uploadId = undefined;
+        updates.parts = [];
+        updates.partSize = undefined;
       }
 
       this.updateItem(item.id, updates);
       await updateQueueItem(item.id, updates);
     } finally {
       this.processing.delete(item.id);
+      this.controllers.delete(item.id);
       this.pumpQueue();
     }
+  }
+
+  /** Copies a small file into IndexedDB after its upload has started, so it can resume after a
+   *  reload. Serialised and best-effort: failing (quota, private mode) only costs resumability. */
+  private persistFileInBackground(id: string, file: File) {
+    if (file.size > PERSIST_FILE_MAX_BYTES) return;
+    this.persistChain = this.persistChain.then(async () => {
+      const current = this.items.get(id);
+      if (!current || current.status === 'completed') return;
+      try {
+        await updateQueueItem(id, { file });
+      } catch (err) {
+        console.warn('[UploadManager] Could not persist file for reload-resume:', err);
+      }
+    });
   }
 
   private updateItem(id: string, updates: Partial<UploadQueueItem>) {
@@ -798,49 +732,6 @@ class UploadManager {
     } catch (err) {
       console.warn('[UploadManager] Video poster capture/upload failed (nightly job will retry):', err);
     }
-  }
-
-  private async uploadPreview(eventSlug: string, photoId: string, previewBlob: Blob) {
-    const { uploadId } = await startUpload(
-      eventSlug, photoId, `${photoId}_preview.jpg`,
-      undefined, undefined, undefined, undefined, undefined, undefined,
-      undefined, undefined, undefined, undefined, undefined, undefined,
-      undefined, true,
-    );
-    const parts: Array<{ partNumber: number; etag: string }> = [];
-    const totalParts = Math.ceil(previewBlob.size / CHUNK_SIZE);
-    for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
-      const start = (partNumber - 1) * CHUNK_SIZE;
-      const end = Math.min(start + CHUNK_SIZE, previewBlob.size);
-      const chunk = previewBlob.slice(start, end);
-      const { etag } = await this.uploadChunkWithRetry(eventSlug, photoId, uploadId, partNumber, chunk, true);
-      parts.push({ partNumber, etag });
-    }
-    await completeUpload(eventSlug, photoId, uploadId, parts, true);
-  }
-
-  private async uploadChunkWithRetry(
-    eventSlug: string, photoId: string, uploadId: string,
-    partNumber: number, chunk: Blob, isPreview?: boolean, fileType?: string,
-  ): Promise<{ etag: string }> {
-    let lastError: unknown;
-    for (let attempt = 0; attempt <= MAX_CHUNK_RETRIES; attempt++) {
-      try {
-        return await uploadPart(eventSlug, photoId, uploadId, partNumber, chunk, isPreview, fileType);
-      } catch (err) {
-        lastError = err;
-        // Client errors (bad request, auth, not found, payload too large, etc.)
-        // will never succeed by retrying the same chunk unchanged — retrying
-        // just delays the inevitable failure and wastes the user's data/battery.
-        // Only retry on network failures, timeouts, and server-side errors
-        // (5xx/429), which are the transient cases retries actually help with.
-        if (isNonRetryableUploadError(err) || attempt >= MAX_CHUNK_RETRIES) {
-          break;
-        }
-        await new Promise(resolve => setTimeout(resolve, CHUNK_RETRY_DELAY * (attempt + 1)));
-      }
-    }
-    throw lastError;
   }
 
   // ── EXIF helpers ──

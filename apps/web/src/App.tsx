@@ -9,6 +9,7 @@ import { RefreshProvider } from './contexts/RefreshContext';
 import { UploadProvider } from './contexts/UploadContext';
 import { PhotoNavigationProvider } from './contexts/PhotoNavigationContext';
 import GlobalUploadIndicator from './components/GlobalUploadIndicator';
+import NativeUploadIndicator from './components/NativeUploadIndicator';
 import RequireProfileName from './components/RequireProfileName';
 import { OfflineBanner } from './components/OfflineBanner';
 import { ToastProvider } from './components/Toast';
@@ -370,6 +371,7 @@ function App() {
                   </Suspense>
                   <AndroidAppPrompt />
                   <GlobalUploadIndicator />
+                  <NativeUploadIndicator />
                   <OfflineBanner />
                   <RequireProfileName />
                   </PhotoNavigationProvider>

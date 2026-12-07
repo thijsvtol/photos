@@ -28,6 +28,49 @@ export interface QuarantinedFile {
   error: string | null;
 }
 
+/**
+ * Progress of MANUAL uploads — files picked in the app (pickAndEnqueue) or shared into it
+ * (enqueueUploads) — as tracked by the native engine. `uploaded`/`duplicates`/`failed` cover
+ * the current batch only (since files were last enqueued with nothing in flight), while
+ * `pending` (queued, or waiting out a retry) and `uploading` are always live.
+ */
+export interface ManualUploadStatus {
+  pending: number;
+  uploading: number;
+  uploaded: number;
+  /** Skipped because the same content is already in the album. */
+  duplicates: number;
+  /** Gave up after repeated failures. */
+  failed: number;
+  /** pending + uploading + uploaded + duplicates + failed for this batch. */
+  total: number;
+  /** The file currently moving, with its percentage (0–100), when one is. */
+  currentName?: string;
+  currentPercent?: number;
+  currentEventSlug?: string;
+}
+
+/** A file offered to enqueueUploads(), e.g. from the share-to-app flow. */
+export interface ManualUploadFile {
+  /** file:// URI inside the app's share cache, or a content:// URI. */
+  uri: string;
+  name: string;
+  mimeType: string;
+  size?: number;
+  lastModified?: number;
+}
+
+export interface EnqueueResult {
+  /** Files queued for upload. */
+  enqueued: number;
+  /** Files already queued/in flight (nothing to do). */
+  skipped: number;
+  /** Files that can't be uploaded (unsupported type, empty, unreadable). */
+  rejected: { name: string; reason: string }[];
+  /** pickAndEnqueue only: the user dismissed the picker without choosing. */
+  cancelled?: boolean;
+}
+
 export interface FolderSyncStatus extends FolderSyncSettings {
   /** A sync run is in progress right now. */
   running: boolean;
@@ -44,13 +87,15 @@ export interface FolderSyncStatus extends FolderSyncSettings {
    * requestIgnoreBatteryOptimizations() below.
    */
   batteryOptimizationIgnored: boolean;
-  /** Discovered but not yet uploaded. */
+  /** Folder sync only: discovered but not yet uploaded. */
   pending: number;
   uploaded: number;
   /** Skipped because the content was already present locally or server-side. */
   duplicates: number;
   failed: number;
   quarantined: QuarantinedFile[];
+  /** Manual (picked/shared) uploads, scoped to `eventSlug` when one was passed. */
+  manual: ManualUploadStatus;
 }
 
 /** A photo the native engine uploaded that still needs client-side face detection. */
@@ -90,6 +135,30 @@ export interface FolderSyncPlugin {
 
   getStatus(options?: { eventSlug?: string }): Promise<FolderSyncStatus>;
 
+  /**
+   * Opens the native multi-select document picker (images, videos and camera RAW) and queues
+   * whatever the user picks for upload to the album, then starts an immediate foreground
+   * upload run. Bytes never enter the WebView. Resolves once the files are QUEUED, not uploaded.
+   */
+  pickAndEnqueue(options: { eventSlug: string }): Promise<EnqueueResult>;
+
+  /**
+   * Queues files the web layer already has URIs for (the share-to-app flow's cached
+   * file:// copies). Same result shape as pickAndEnqueue. The engine deletes cached copies
+   * once they're uploaded or given up on.
+   */
+  enqueueUploads(options: { eventSlug: string; files: ManualUploadFile[] }): Promise<EnqueueResult>;
+
+  /**
+   * Fired when manual-upload progress moves or a file settles (uploaded / duplicate / failed),
+   * with the same status getStatus().manual reports (all events). Only emitted while the
+   * WebView is alive — re-read getStatus() on resume.
+   */
+  addListener(
+    eventName: 'uploadsChanged',
+    listener: (event: { manual: ManualUploadStatus }) => void,
+  ): Promise<{ remove: () => Promise<void> }>;
+
   /** Puts a quarantined file back in the queue and kicks a run. */
   retryFailed(options: { id: number }): Promise<void>;
 
@@ -127,13 +196,23 @@ export interface FolderSyncPlugin {
  *
  * The engine runs in a WorkManager job with no WebView alive — that is the
  * whole point, since the previous JS implementation died the moment the app was
- * swiped away and so never actually synced in the background. This plugin only
- * handles configuration, status, and the face-detection handoff (face
+ * swiped away and so never actually synced in the background. This plugin
+ * handles configuration, status, queueing manual uploads (pickAndEnqueue /
+ * enqueueUploads) and the face-detection handoff (face
  * embeddings need the WASM model, which only exists in the WebView).
  *
  * Falls back to a web stub that reports a disabled, empty engine, so callers
  * don't need to branch on platform for reads.
  */
+export const EMPTY_MANUAL_STATUS: ManualUploadStatus = {
+  pending: 0,
+  uploading: 0,
+  uploaded: 0,
+  duplicates: 0,
+  failed: 0,
+  total: 0,
+};
+
 const FolderSync = registerPlugin<FolderSyncPlugin>('FolderSync', {
   web: () => ({
     async configure() { /* folder sync is mobile-only */ },
@@ -154,8 +233,17 @@ const FolderSync = registerPlugin<FolderSyncPlugin>('FolderSync', {
         duplicates: 0,
         failed: 0,
         quarantined: [],
+        manual: { ...EMPTY_MANUAL_STATUS },
       };
     },
+    // Manual uploads on the web go through uploadManager; callers branch on Capacitor.
+    async pickAndEnqueue(): Promise<EnqueueResult> {
+      return { enqueued: 0, skipped: 0, rejected: [], cancelled: true };
+    },
+    async enqueueUploads(): Promise<EnqueueResult> {
+      return { enqueued: 0, skipped: 0, rejected: [] };
+    },
+    async addListener() { return { remove: async () => {} }; },
     async retryFailed() { /* folder sync is mobile-only */ },
     async resetLedger() { return { removed: 0 }; },
     async takePendingFaceJobs() { return { jobs: [] }; },

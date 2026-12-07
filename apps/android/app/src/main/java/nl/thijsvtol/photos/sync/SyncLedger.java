@@ -37,8 +37,19 @@ import java.util.Locale;
 public class SyncLedger extends SQLiteOpenHelper {
 
     private static final String DB_NAME = "sync_ledger.db";
-    private static final int DB_VERSION = 3;
+    private static final int DB_VERSION = 5;
     public static final String TABLE = "synced_files";
+    /** Server-side cancels that couldn't be delivered yet (see {@link #queueCancel}). */
+    public static final String CANCEL_TABLE = "pending_cancels";
+
+    /**
+     * {@code tree_uri} value marking a row as a MANUAL upload — a file the user picked in the
+     * app or shared into it — rather than something discovered by scanning a synced folder.
+     * Manual rows are processed even when folder sync is disabled, ignore the Wi-Fi-only /
+     * battery rules (the user explicitly asked for them), and are never touched by
+     * {@link #forget}. No schema column is needed: a real SAF tree URI can never equal this.
+     */
+    public static final String MANUAL_TREE_URI = "manual:";
 
     // ── state values ──
     /** Discovered by a scan, not yet hashed. */
@@ -95,6 +106,10 @@ public class SyncLedger extends SQLiteOpenHelper {
                 + "state TEXT NOT NULL,"
                 + "upload_id TEXT,"
                 + "parts_json TEXT,"
+                // Byte size of every part but the last in parts_json. Resuming MUST reuse it:
+                // R2 requires equal-sized parts, and the size differs between direct (16MiB)
+                // and Worker-proxied (5-64MB) uploads.
+                + "part_size INTEGER,"
                 + "preview_done INTEGER NOT NULL DEFAULT 0,"
                 + "faces_pending INTEGER NOT NULL DEFAULT 0,"
                 + "retries INTEGER NOT NULL DEFAULT 0,"
@@ -113,6 +128,24 @@ public class SyncLedger extends SQLiteOpenHelper {
         // Look up a row by its server photo id — used to map a server deletion back to the local
         // file that produced it (deleteLocalFiles / byPhotoId).
         db.execSQL("CREATE INDEX idx_photo_id ON " + TABLE + "(photo_id)");
+        createCancelTable(db);
+    }
+
+    /**
+     * Cancels owed to the server for uploads we gave up on. A separate table rather than columns
+     * on the row: the row can be revived/forgotten/reused while the server-side orphan (an
+     * incomplete photo row + R2 multipart upload) still needs aborting.
+     */
+    private static void createCancelTable(SQLiteDatabase db) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS " + CANCEL_TABLE + " ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "event_slug TEXT NOT NULL,"
+                + "photo_id TEXT NOT NULL UNIQUE,"
+                + "upload_id TEXT,"
+                + "file_type TEXT,"
+                + "created_at INTEGER NOT NULL)"
+        );
     }
 
     @Override
@@ -147,6 +180,15 @@ public class SyncLedger extends SQLiteOpenHelper {
             // Index for photo_id lookups added for the "delete local when deleted online" feature.
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_photo_id ON " + TABLE + "(photo_id)");
         }
+
+        if (oldVersion < 4) {
+            // NULL means "legacy row": its parts (if any) were cut at the proxy chunk size.
+            db.execSQL("ALTER TABLE " + TABLE + " ADD COLUMN part_size INTEGER");
+        }
+
+        if (oldVersion < 5) {
+            createCancelTable(db);
+        }
     }
 
     /** A row of the ledger, as consumed by the sync worker. */
@@ -165,9 +207,15 @@ public class SyncLedger extends SQLiteOpenHelper {
         public String state;
         public String uploadId;
         public String partsJson;
+        /** Part size of the saved parts, or 0 for legacy rows (cut at the proxy chunk size). */
+        public long partSize;
         public boolean previewDone;
         public int retries;
         public String error;
+
+        public boolean isManual() {
+            return MANUAL_TREE_URI.equals(treeUri);
+        }
     }
 
     private static Entry readEntry(Cursor c) {
@@ -186,6 +234,8 @@ public class SyncLedger extends SQLiteOpenHelper {
         e.state = c.getString(c.getColumnIndexOrThrow("state"));
         e.uploadId = c.getString(c.getColumnIndexOrThrow("upload_id"));
         e.partsJson = c.getString(c.getColumnIndexOrThrow("parts_json"));
+        int partSizeCol = c.getColumnIndexOrThrow("part_size");
+        e.partSize = c.isNull(partSizeCol) ? 0L : c.getLong(partSizeCol);
         e.previewDone = c.getInt(c.getColumnIndexOrThrow("preview_done")) == 1;
         e.retries = c.getInt(c.getColumnIndexOrThrow("retries"));
         e.error = c.getString(c.getColumnIndexOrThrow("error"));
@@ -252,12 +302,22 @@ public class SyncLedger extends SQLiteOpenHelper {
 
     // ── queue reads ──
 
-    /** Pending (unhashed) rows for an event, oldest capture first. */
+    /** Pending (unhashed) FOLDER rows for an event, oldest capture first. */
     public List<Entry> pendingForHashing(String eventSlug, int limit) {
         return query(
-            "state = ? AND event_slug = ?",
-            new String[]{STATE_PENDING, eventSlug},
+            "state = ? AND event_slug = ? AND tree_uri != ?",
+            new String[]{STATE_PENDING, eventSlug, MANUAL_TREE_URI},
             "mtime ASC",
+            limit
+        );
+    }
+
+    /** Pending (unhashed) manual rows across all events, in the order the user added them. */
+    public List<Entry> pendingManualForHashing(int limit) {
+        return query(
+            "state = ? AND tree_uri = ?",
+            new String[]{STATE_PENDING, MANUAL_TREE_URI},
+            "id ASC",
             limit
         );
     }
@@ -265,14 +325,21 @@ public class SyncLedger extends SQLiteOpenHelper {
     /**
      * Rows ready to upload: hashed-and-unique, plus failed rows whose
      * exponential backoff has elapsed and that still have attempts left.
-     * Oldest capture first so a backlog drains in chronological order.
+     * Manual rows come first (the user is waiting on them), then oldest
+     * capture first so a folder backlog drains in chronological order.
+     *
+     * @param includeFolders false when folder sync is gated off (disabled, no
+     *                       folders, Wi-Fi-only on a metered link): only manual
+     *                       rows are offered.
      */
-    public List<Entry> readyToUpload(int limit) {
+    public List<Entry> readyToUpload(int limit, boolean includeFolders) {
         long now = System.currentTimeMillis();
         List<Entry> all = query(
-            "state = ? OR (state = ? AND retries < " + MAX_RETRIES + ")",
+            "(state = ? OR (state = ? AND retries < " + MAX_RETRIES + "))"
+                + (includeFolders ? "" : " AND tree_uri = '" + MANUAL_TREE_URI + "'"),
             new String[]{STATE_HASHED, STATE_FAILED},
-            "mtime ASC",
+            "CASE WHEN tree_uri = '" + MANUAL_TREE_URI + "' THEN 0 ELSE 1 END, "
+                + "CASE WHEN tree_uri = '" + MANUAL_TREE_URI + "' THEN id ELSE mtime END ASC",
             limit * 2
         );
         List<Entry> due = new ArrayList<>();
@@ -321,6 +388,17 @@ public class SyncLedger extends SQLiteOpenHelper {
         update(id, v);
     }
 
+    /**
+     * Records a computed hash but leaves the row PENDING: it has been hashed, not yet checked
+     * against the server. The next run skips the re-hash and only does the check, after which
+     * {@link #markHashed} releases the row for upload.
+     */
+    public void saveHash(long id, String fileHash) {
+        ContentValues v = new ContentValues();
+        v.put("file_hash", fileHash);
+        update(id, v);
+    }
+
     public void markDuplicate(long id, String fileHash) {
         ContentValues v = new ContentValues();
         if (fileHash != null) v.put("file_hash", fileHash);
@@ -337,11 +415,16 @@ public class SyncLedger extends SQLiteOpenHelper {
         update(id, v);
     }
 
-    /** Persists multipart resume state. Called as each part lands. */
-    public void saveResumeState(long id, String uploadId, String partsJson) {
+    /**
+     * Persists multipart resume state. Called as each part lands, in whatever
+     * order parts finish — the saved list is a set of completed part numbers,
+     * not a prefix, and {@code partSize} pins the part layout for the resume.
+     */
+    public void saveResumeState(long id, String uploadId, String partsJson, long partSize) {
         ContentValues v = new ContentValues();
         v.put("upload_id", uploadId);
         v.put("parts_json", partsJson);
+        v.put("part_size", partSize);
         update(id, v);
     }
 
@@ -353,6 +436,7 @@ public class SyncLedger extends SQLiteOpenHelper {
         v.putNull("error");
         v.putNull("upload_id");
         v.putNull("parts_json");
+        v.putNull("part_size");
         update(id, v);
     }
 
@@ -372,6 +456,7 @@ public class SyncLedger extends SQLiteOpenHelper {
         if (!keepResumeState) {
             v.putNull("upload_id");
             v.putNull("parts_json");
+            v.putNull("part_size");
         }
         update(id, v);
     }
@@ -389,9 +474,11 @@ public class SyncLedger extends SQLiteOpenHelper {
      * run continues from the last completed part.
      */
     public void markInterrupted(long id) {
-        Entry e = byId(id);
         ContentValues v = new ContentValues();
-        v.put("state", e != null && e.fileHash != null ? STATE_HASHED : STATE_PENDING);
+        // An upload only ever starts from HASHED (or a retried FAILED row), i.e. after the
+        // hash + duplicate check. Go back there even when file_hash is NULL (unreadable /
+        // unhashable): PENDING would redo the whole hash for a file that was already cleared.
+        v.put("state", STATE_HASHED);
         v.putNull("error");
         update(id, v);
     }
@@ -417,9 +504,12 @@ public class SyncLedger extends SQLiteOpenHelper {
             if (retries >= MAX_RETRIES) {
                 v.put("state", STATE_FAILED);
                 v.put("error", "Sync was interrupted repeatedly while uploading this file");
+                // The server may hold an incomplete photo row + multipart upload for it.
+                if (e.photoId != null) queueCancel(e.eventSlug, e.photoId, e.uploadId, e.mime);
             } else {
-                // Back to the upload queue with resume state intact.
-                v.put("state", e.fileHash != null ? STATE_HASHED : STATE_PENDING);
+                // Back to the upload queue with resume state intact. HASHED even without a hash:
+                // the row got to UPLOADING, so it already passed the dedupe step.
+                v.put("state", STATE_HASHED);
                 v.put("error", "Interrupted, will resume");
             }
             update(e.id, v);
@@ -475,13 +565,165 @@ public class SyncLedger extends SQLiteOpenHelper {
         getWritableDatabase().update(TABLE, v, "photo_id = ?", new String[]{photoId});
     }
 
+    // ── manual uploads (files picked in the app or shared into it) ──
+
+    /**
+     * Queues a user-picked/shared file as a {@link #MANUAL_TREE_URI} row.
+     *
+     * DEDUPE RULE. The unique identity index (event_slug, doc_id, size, mtime)
+     * exists so a re-scanned FOLDER never re-uploads. A manual pick is a
+     * deliberate act, so it must not be silently swallowed by an old verdict —
+     * the user may have deleted the photo online and be re-uploading it:
+     *  - same identity still queued/in flight → skipped (already on its way);
+     *  - same identity uploaded / duplicate / failed / locally deleted → the
+     *    row is REVIVED (back to pending, history cleared, now manual-owned)
+     *    rather than rejected by the index;
+     *  - the local "hash already uploaded" shortcut is NOT applied to manual
+     *    rows (see FolderSyncWorker.hashAndDedupeManual): the server's
+     *    check-hashes answer is authoritative about whether the photo is still
+     *    online, so re-uploading after an online delete works while a true
+     *    duplicate is still skipped.
+     *
+     * @return true if the file was queued, false if it is already queued.
+     */
+    public synchronized boolean enqueueManual(
+        String eventSlug, String uri, String docId, String name, String fileType, long size, long mtime
+    ) {
+        SQLiteDatabase db = getWritableDatabase();
+        long now = System.currentTimeMillis();
+
+        List<Entry> existing = query(
+            "event_slug = ? AND doc_id = ? AND size = ? AND mtime = ?",
+            new String[]{eventSlug, docId, String.valueOf(size), String.valueOf(mtime)}, null, 1
+        );
+
+        if (!existing.isEmpty()) {
+            Entry e = existing.get(0);
+            if (STATE_PENDING.equals(e.state) || STATE_HASHED.equals(e.state)
+                || STATE_UPLOADING.equals(e.state)) {
+                return false;
+            }
+            ContentValues v = new ContentValues();
+            v.put("tree_uri", MANUAL_TREE_URI);
+            v.put("doc_uri", uri);
+            v.put("name", name);
+            v.put("mime", fileType);
+            v.put("state", STATE_PENDING);
+            v.put("retries", 0);
+            v.put("preview_done", 0);
+            v.put("faces_pending", 0);
+            v.putNull("file_hash");
+            v.putNull("photo_id");
+            v.putNull("upload_id");
+            v.putNull("parts_json");
+            v.putNull("part_size");
+            v.putNull("last_attempt");
+            v.putNull("error");
+            update(e.id, v);
+            return true;
+        }
+
+        ContentValues v = new ContentValues();
+        v.put("event_slug", eventSlug);
+        v.put("tree_uri", MANUAL_TREE_URI);
+        v.put("doc_uri", uri);
+        v.put("doc_id", docId);
+        v.put("name", name);
+        v.put("mime", fileType);
+        v.put("size", size);
+        v.put("mtime", mtime);
+        v.put("state", STATE_PENDING);
+        v.put("created_at", now);
+        v.put("updated_at", now);
+        return db.insertWithOnConflict(TABLE, null, v, SQLiteDatabase.CONFLICT_IGNORE) != -1;
+    }
+
+    /**
+     * Whether another manual row still needs the file/grant behind {@code docUri}: it is queued,
+     * in flight or waiting out a retry, or it is an uploaded image still parked for face
+     * detection. The same file can be queued for two events (the identity index includes the
+     * event), so a source may only be released when its LAST user is done with it.
+     *
+     * @param excludeId the row that is finishing (or -1 for a candidate that has no row)
+     */
+    public boolean isSourceInUse(String docUri, long excludeId) {
+        if (docUri == null) return false;
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM " + TABLE + " WHERE tree_uri = ? AND doc_uri = ? AND id != ? AND ("
+                    + "state IN ('" + STATE_PENDING + "','" + STATE_HASHED + "','" + STATE_UPLOADING + "')"
+                    + " OR (state = '" + STATE_FAILED + "' AND retries < " + MAX_RETRIES + ")"
+                    + " OR faces_pending = 1) LIMIT 1",
+                new String[]{MANUAL_TREE_URI, docUri, String.valueOf(excludeId)})) {
+            return c.moveToFirst();
+        }
+    }
+
+    /** Manual rows that still need work: queued, in flight, or failed with attempts left. */
+    public int manualBacklogCount() {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT COUNT(*) FROM " + TABLE + " WHERE tree_uri = ? AND ("
+                    + "state IN ('" + STATE_PENDING + "','" + STATE_HASHED + "','" + STATE_UPLOADING + "')"
+                    + " OR (state = '" + STATE_FAILED + "' AND retries < " + MAX_RETRIES + "))",
+                new String[]{MANUAL_TREE_URI})) {
+            return c.moveToFirst() ? c.getInt(0) : 0;
+        }
+    }
+
+    /** Manual rows that are runnable right now (as opposed to waiting out a retry backoff). */
+    public int manualActiveCount() {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT COUNT(*) FROM " + TABLE + " WHERE tree_uri = ? AND state IN ('"
+                    + STATE_PENDING + "','" + STATE_HASHED + "','" + STATE_UPLOADING + "')",
+                new String[]{MANUAL_TREE_URI})) {
+            return c.moveToFirst() ? c.getInt(0) : 0;
+        }
+    }
+
+    /** Live counts for the manual-upload UI; settled states only count rows touched since {@code sinceMs}. */
+    public static class ManualCounts {
+        public int pending;
+        public int uploading;
+        public int uploaded;
+        public int duplicates;
+        public int failed;
+    }
+
+    public ManualCounts manualCounts(String eventSlug, long sinceMs) {
+        ManualCounts out = new ManualCounts();
+        String sql = "SELECT state, (retries >= " + MAX_RETRIES + ") AS exhausted, updated_at >= ? AS recent, COUNT(*)"
+            + " FROM " + TABLE + " WHERE tree_uri = ?" + (eventSlug != null ? " AND event_slug = ?" : "")
+            + " GROUP BY state, exhausted, recent";
+        String[] args = eventSlug != null
+            ? new String[]{String.valueOf(sinceMs), MANUAL_TREE_URI, eventSlug}
+            : new String[]{String.valueOf(sinceMs), MANUAL_TREE_URI};
+        try (Cursor c = getReadableDatabase().rawQuery(sql, args)) {
+            while (c.moveToNext()) {
+                String state = c.getString(0);
+                boolean exhausted = c.getInt(1) == 1;
+                boolean recent = c.getInt(2) == 1;
+                int n = c.getInt(3);
+                if (STATE_PENDING.equals(state) || STATE_HASHED.equals(state)) out.pending += n;
+                else if (STATE_UPLOADING.equals(state)) out.uploading += n;
+                else if (STATE_UPLOADED.equals(state) && recent) out.uploaded += n;
+                else if (STATE_DUPLICATE.equals(state) && recent) out.duplicates += n;
+                else if (STATE_FAILED.equals(state)) {
+                    // A failed row with attempts left is simply waiting for its retry.
+                    if (!exhausted) out.pending += n;
+                    else if (recent) out.failed += n;
+                }
+            }
+        }
+        return out;
+    }
+
     // ── stats & maintenance ──
 
+    /** Folder-sync rows in a state (manual uploads are reported separately, see {@link #manualCounts}). */
     public int countByState(String state, String eventSlug) {
-        String sql = "SELECT COUNT(*) FROM " + TABLE + " WHERE state = ?";
+        String sql = "SELECT COUNT(*) FROM " + TABLE + " WHERE state = ? AND tree_uri != ?";
         String[] args = eventSlug == null
-            ? new String[]{state}
-            : new String[]{state, eventSlug};
+            ? new String[]{state, MANUAL_TREE_URI}
+            : new String[]{state, MANUAL_TREE_URI, eventSlug};
         if (eventSlug != null) sql += " AND event_slug = ?";
         try (Cursor c = getReadableDatabase().rawQuery(sql, args)) {
             return c.moveToFirst() ? c.getInt(0) : 0;
@@ -490,12 +732,17 @@ public class SyncLedger extends SQLiteOpenHelper {
 
     /** Quarantined files, for the "these were skipped" UI. */
     public List<Entry> failedEntries(String eventSlug, int limit) {
+        // Folder rows only: a given-up manual row has already released its source, so it can't be
+        // retried — those failures are reported through manualCounts().failed instead.
         if (eventSlug == null) {
-            return query("state = ? AND retries >= " + MAX_RETRIES, new String[]{STATE_FAILED}, "updated_at DESC", limit);
+            return query(
+                "state = ? AND retries >= " + MAX_RETRIES + " AND tree_uri != ?",
+                new String[]{STATE_FAILED, MANUAL_TREE_URI}, "updated_at DESC", limit
+            );
         }
         return query(
-            "state = ? AND retries >= " + MAX_RETRIES + " AND event_slug = ?",
-            new String[]{STATE_FAILED, eventSlug}, "updated_at DESC", limit
+            "state = ? AND retries >= " + MAX_RETRIES + " AND event_slug = ? AND tree_uri != ?",
+            new String[]{STATE_FAILED, eventSlug, MANUAL_TREE_URI}, "updated_at DESC", limit
         );
     }
 
@@ -506,8 +753,64 @@ public class SyncLedger extends SQLiteOpenHelper {
         v.putNull("error");
         v.putNull("last_attempt");
         Entry e = byId(id);
-        v.put("state", e != null && e.fileHash != null ? STATE_HASHED : STATE_PENDING);
+        // Failed rows come from the upload stage, so they are past the dedupe step (see markInterrupted).
+        v.put("state", STATE_HASHED);
+        // The retry reuses this photo id; a queued server cancel for it must not delete the row
+        // the retry is about to upload.
+        if (e != null && e.photoId != null) clearCancelForPhoto(e.photoId);
         update(id, v);
+    }
+
+    // ── pending server cancels ──
+
+    /** Remembers that the server still has to be told to cancel this upload. Idempotent per photo id. */
+    public void queueCancel(String eventSlug, String photoId, String uploadId, String fileType) {
+        if (photoId == null) return;
+        ContentValues v = new ContentValues();
+        v.put("event_slug", eventSlug);
+        v.put("photo_id", photoId);
+        if (uploadId != null) v.put("upload_id", uploadId);
+        else v.putNull("upload_id");
+        if (fileType != null) v.put("file_type", fileType);
+        else v.putNull("file_type");
+        v.put("created_at", System.currentTimeMillis());
+        getWritableDatabase().insertWithOnConflict(CANCEL_TABLE, null, v, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    /** One undelivered cancel. */
+    public static class PendingCancel {
+        public long id;
+        public String eventSlug;
+        public String photoId;
+        public String uploadId;
+        public String fileType;
+        public long createdAt;
+    }
+
+    public List<PendingCancel> pendingCancels(int limit) {
+        List<PendingCancel> out = new ArrayList<>();
+        try (Cursor c = getReadableDatabase().query(
+                CANCEL_TABLE, null, null, null, null, null, "id ASC", String.valueOf(limit))) {
+            while (c.moveToNext()) {
+                PendingCancel p = new PendingCancel();
+                p.id = c.getLong(c.getColumnIndexOrThrow("id"));
+                p.eventSlug = c.getString(c.getColumnIndexOrThrow("event_slug"));
+                p.photoId = c.getString(c.getColumnIndexOrThrow("photo_id"));
+                p.uploadId = c.getString(c.getColumnIndexOrThrow("upload_id"));
+                p.fileType = c.getString(c.getColumnIndexOrThrow("file_type"));
+                p.createdAt = c.getLong(c.getColumnIndexOrThrow("created_at"));
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
+    public void clearCancel(long id) {
+        getWritableDatabase().delete(CANCEL_TABLE, "id = ?", new String[]{String.valueOf(id)});
+    }
+
+    private void clearCancelForPhoto(String photoId) {
+        getWritableDatabase().delete(CANCEL_TABLE, "photo_id = ?", new String[]{photoId});
     }
 
     /**
@@ -516,11 +819,16 @@ public class SyncLedger extends SQLiteOpenHelper {
      * hash pre-check still suppresses genuine duplicates afterwards.
      */
     public int forget(String treeUri, String eventSlug) {
+        // Manual uploads are never "folder history": forgetting must not drop
+        // queued/in-flight user picks (or their resume state).
         if (treeUri != null) {
+            if (MANUAL_TREE_URI.equals(treeUri)) return 0;
             return getWritableDatabase().delete(TABLE, "tree_uri = ?", new String[]{treeUri});
         }
         if (eventSlug != null) {
-            return getWritableDatabase().delete(TABLE, "event_slug = ?", new String[]{eventSlug});
+            return getWritableDatabase().delete(
+                TABLE, "event_slug = ? AND tree_uri != ?", new String[]{eventSlug, MANUAL_TREE_URI}
+            );
         }
         return 0;
     }

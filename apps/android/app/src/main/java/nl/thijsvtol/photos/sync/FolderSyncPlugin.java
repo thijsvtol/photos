@@ -1,29 +1,49 @@
 package nl.thijsvtol.photos.sync;
 
+import android.app.Activity;
+import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+
+import androidx.activity.result.ActivityResult;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONException;
+import org.json.JSONObject;
 
+import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 
 /**
- * JS bridge to the native folder-sync engine.
+ * JS bridge to the native upload engine.
  *
  * The engine itself runs in a WorkManager job with no WebView alive, so this
- * plugin is purely for configuration, status, and the handful of handoffs that
- * genuinely need the web layer (face detection, which requires the WASM model
- * that only exists in the WebView).
+ * plugin is purely for configuration, status, the handoffs that genuinely need
+ * the web layer (face detection, which requires the WASM model that only exists
+ * in the WebView), and for queueing MANUAL uploads — files the user picks in the
+ * app ({@link #pickAndEnqueue}) or shares into it ({@link #enqueueUploads}).
+ * Those never touch the WebView: bytes stream from the URI straight to the
+ * server inside the worker.
  *
- * See apps/web/src/services/folderSync.ts for the TypeScript side.
+ * Emits the {@code uploadsChanged} event (payload: {@code {manual: {...}}}, the
+ * same shape getStatus reports) whenever manual-upload progress moves or a file
+ * settles. It only fires while the WebView is alive; JS re-reads getStatus on
+ * resume to cover the gaps.
+ *
+ * See apps/web/src/services/folderSyncPlugin.ts for the TypeScript side.
  */
 @CapacitorPlugin(name = "FolderSync")
 public class FolderSyncPlugin extends Plugin {
@@ -31,12 +51,30 @@ public class FolderSyncPlugin extends Plugin {
     private static final int MAX_FACE_JOBS_PER_DRAIN = 50;
     private static final int MAX_FAILED_ENTRIES = 100;
 
+    @Override
+    public void load() {
+        SyncEvents.setListener(() -> {
+            JSObject payload = new JSObject();
+            payload.put("manual", manualStatus(null));
+            notifyListeners("uploadsChanged", payload);
+        });
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        SyncEvents.setListener(null);
+    }
+
     private SyncConfig config() {
         return new SyncConfig(getContext());
     }
 
-    private SyncLedger ledger() {
-        return new SyncLedger(getContext());
+    private SyncLedger ledger;
+
+    /** One helper (and so one set of DB connections) per plugin instance, not per call. */
+    private synchronized SyncLedger ledger() {
+        if (ledger == null) ledger = new SyncLedger(getContext());
+        return ledger;
     }
 
     /**
@@ -146,8 +184,34 @@ public class FolderSyncPlugin extends Plugin {
             quarantined.put(o);
         }
         result.put("quarantined", quarantined);
+        result.put("manual", manualStatus(eventSlug));
 
         call.resolve(result);
+    }
+
+    /**
+     * Progress of manual uploads (picked/shared files), optionally for one event.
+     * pending = queued or waiting on a retry; uploaded/duplicates/failed cover the
+     * current batch only (see SyncConfig#getManualBatchStart).
+     */
+    private JSObject manualStatus(String eventSlug) {
+        SyncLedger.ManualCounts counts = ledger().manualCounts(eventSlug, config().getManualBatchStart());
+        JSObject o = new JSObject();
+        o.put("pending", counts.pending);
+        o.put("uploading", counts.uploading);
+        o.put("uploaded", counts.uploaded);
+        o.put("duplicates", counts.duplicates);
+        o.put("failed", counts.failed);
+        o.put("total", counts.pending + counts.uploading + counts.uploaded + counts.duplicates + counts.failed);
+
+        String currentName = SyncEvents.currentName();
+        String currentEvent = SyncEvents.currentEventSlug();
+        if (currentName != null && (eventSlug == null || eventSlug.equals(currentEvent))) {
+            o.put("currentName", currentName);
+            o.put("currentPercent", SyncEvents.currentPercent());
+            o.put("currentEventSlug", currentEvent);
+        }
+        return o;
     }
 
     /** Puts a quarantined file back in the queue (per-file "Retry" in the UI). */
@@ -158,9 +222,288 @@ public class FolderSyncPlugin extends Plugin {
             call.reject("id is required");
             return;
         }
+        SyncLedger.Entry row = ledger().byId(id);
+        if (row != null && row.isManual()) {
+            // A given-up manual row already released its source (cache copy / persisted grant),
+            // so a retry could only create a server photo row and then fail reading the file.
+            call.reject("Manual uploads can't be retried — pick the file again");
+            return;
+        }
         ledger().resetRetries(id);
         SyncScheduler.runNow(getContext());
         call.resolve();
+    }
+
+    // ── manual uploads ──
+
+    /** A user-picked or shared file, as read from its provider. */
+    private static class Candidate {
+        String uri;
+        String name;
+        String mime;
+        long size = -1;
+        long mtime = 0;
+    }
+
+    /**
+     * Opens the system multi-select document picker and queues whatever the user
+     * picks for upload to {@code eventSlug}, then starts an immediate
+     * user-initiated run. Resolves with {@code {enqueued, skipped, rejected:[{name, reason}]}}
+     * (and {@code cancelled: true} if the picker was dismissed).
+     *
+     * ACTION_OPEN_DOCUMENT rather than the media-only photo picker so camera RAW
+     * files (which have no common MIME type) can be chosen; the type filter is
+     * applied afterwards by {@link UploadTypes#classify}, exactly as on the web.
+     */
+    @PluginMethod
+    public void pickAndEnqueue(PluginCall call) {
+        String eventSlug = call.getString("eventSlug");
+        if (eventSlug == null || eventSlug.isEmpty()) {
+            call.reject("eventSlug is required");
+            return;
+        }
+
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, UploadTypes.PICKER_MIME_TYPES);
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+        );
+        startActivityForResult(call, intent, "pickResult");
+    }
+
+    @ActivityCallback
+    private void pickResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null) {
+            call.resolve(enqueueSummary(0, 0, new ArrayList<>(), true));
+            return;
+        }
+
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+
+        String eventSlug = call.getString("eventSlug");
+        // Provider queries can be slow (network-backed providers); keep them off the main thread.
+        getBridge().execute(() -> {
+            ContentResolver resolver = getContext().getContentResolver();
+            List<Candidate> candidates = new ArrayList<>();
+            for (Uri uri : uris) {
+                try {
+                    // Without this the grant dies with the picker's Activity/process, and the
+                    // worker — which may run long after the user left the app — couldn't read the file.
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception e) {
+                    // Not offered by this provider, or already held: the transient grant still works for now.
+                }
+                candidates.add(describe(uri));
+            }
+            call.resolve(enqueue(eventSlug, candidates));
+        });
+    }
+
+    /**
+     * Queues files the web layer already has URIs for — used by the share-to-app
+     * flow, where ShareHandlerPlugin has copied the shared files into
+     * cacheDir/shared and returned file:// URIs. Each file is
+     * {@code {uri, name, mimeType, size, lastModified?}}. Same result shape as
+     * {@link #pickAndEnqueue}. Cached copies are deleted by the engine once the
+     * upload succeeds (or is given up on).
+     */
+    @PluginMethod
+    public void enqueueUploads(PluginCall call) {
+        String eventSlug = call.getString("eventSlug");
+        JSArray files = call.getArray("files");
+        if (eventSlug == null || eventSlug.isEmpty() || files == null) {
+            call.reject("eventSlug and files are required");
+            return;
+        }
+
+        List<Candidate> candidates = new ArrayList<>();
+        for (int i = 0; i < files.length(); i++) {
+            JSONObject o = files.optJSONObject(i);
+            if (o == null) continue;
+            Candidate c = new Candidate();
+            c.uri = o.optString("uri", null);
+            c.name = o.optString("name", null);
+            c.mime = o.optString("mimeType", null);
+            c.size = o.optLong("size", -1);
+            c.mtime = o.optLong("lastModified", 0);
+            if (c.uri == null || c.uri.isEmpty()) continue;
+
+            // A file:// URI is only legitimate for the share cache — never let the web layer
+            // point the engine at arbitrary app-private files.
+            if (c.uri.startsWith("file://")) {
+                if (!ManualSource.isCachedShare(getContext(), c.uri)) {
+                    candidates.add(rejectedCandidate(c.name != null ? c.name : c.uri));
+                    continue;
+                }
+                File f = new File(Uri.parse(c.uri).getPath());
+                if (c.size <= 0) c.size = f.length();
+                if (c.mtime <= 0) c.mtime = f.lastModified();
+            } else if (!c.uri.startsWith("content://")) {
+                candidates.add(rejectedCandidate(c.name != null ? c.name : c.uri));
+                continue;
+            } else if (c.size <= 0 || c.name == null) {
+                Candidate described = describe(Uri.parse(c.uri));
+                if (c.size <= 0) c.size = described.size;
+                if (c.name == null) c.name = described.name;
+                if (c.mtime <= 0) c.mtime = described.mtime;
+            }
+            candidates.add(c);
+        }
+        call.resolve(enqueue(eventSlug, candidates));
+    }
+
+    /** Marker for a candidate that must be reported as rejected ("unreadable"). */
+    private static Candidate rejectedCandidate(String name) {
+        Candidate c = new Candidate();
+        c.name = name;
+        c.uri = null;
+        return c;
+    }
+
+    /** Reads name/size/mtime/mime for a document URI from its provider. */
+    private Candidate describe(Uri uri) {
+        ContentResolver resolver = getContext().getContentResolver();
+        Candidate c = new Candidate();
+        c.uri = uri.toString();
+        try {
+            c.mime = resolver.getType(uri);
+        } catch (Exception ignored) {
+            // classify() falls back to the file extension.
+        }
+
+        Cursor cursor = null;
+        try {
+            try {
+                cursor = resolver.query(uri, new String[]{
+                    OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                }, null, null, null);
+            } catch (Exception e) {
+                // Some providers reject the document-only column.
+                cursor = resolver.query(uri, new String[]{
+                    OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE
+                }, null, null, null);
+            }
+            if (cursor != null && cursor.moveToFirst()) {
+                if (!cursor.isNull(0)) c.name = cursor.getString(0);
+                if (!cursor.isNull(1)) c.size = cursor.getLong(1);
+                if (cursor.getColumnCount() > 2 && !cursor.isNull(2)) c.mtime = cursor.getLong(2);
+            }
+        } catch (Exception ignored) {
+            // Handled by the fallbacks below.
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+
+        if (c.name == null) c.name = uri.getLastPathSegment();
+        if (c.size < 0) {
+            try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(uri, "r")) {
+                if (pfd != null) c.size = pfd.getStatSize();
+            } catch (Exception ignored) {
+                // Stays unknown → rejected as unreadable.
+            }
+        }
+        return c;
+    }
+
+    private String documentIdFor(Uri uri) {
+        try {
+            if ("content".equals(uri.getScheme()) && DocumentsContract.isDocumentUri(getContext(), uri)) {
+                // The authority keeps ids from different providers apart.
+                return uri.getAuthority() + ":" + DocumentsContract.getDocumentId(uri);
+            }
+        } catch (Exception ignored) {
+            // Fall back to the URI itself.
+        }
+        return uri.toString();
+    }
+
+    /** Validates, records and kicks the engine for a batch of candidate files. */
+    private JSObject enqueue(String eventSlug, List<Candidate> candidates) {
+        SyncLedger ledger = ledger();
+        SyncConfig config = config();
+
+        // A batch starts when nothing manual is in flight — see SyncConfig#getManualBatchStart.
+        if (ledger.manualActiveCount() == 0) config.setManualBatchStart(System.currentTimeMillis());
+
+        int enqueued = 0;
+        int skipped = 0;
+        List<String[]> rejected = new ArrayList<>();
+
+        for (Candidate c : candidates) {
+            String name = c.name != null ? c.name : "file";
+            if (c.uri == null) {
+                rejected.add(new String[]{name, "Couldn't read file"});
+                continue;
+            }
+            String fileType = UploadTypes.classify(c.name, c.mime);
+            if (fileType == null) {
+                rejected.add(new String[]{name, "Unsupported file type. Only JPEG/PNG/RAW photos and MP4/MOV videos are supported."});
+                // Nothing will ever read this source: drop the cache copy / persisted grant now —
+                // unless a row that was queued earlier still needs it.
+                ManualSource.releaseIfUnused(getContext(), ledger, c.uri, -1);
+                continue;
+            }
+            if (c.size <= 0) {
+                rejected.add(new String[]{name, c.size == 0 ? "File is empty" : "Couldn't read file"});
+                ManualSource.releaseIfUnused(getContext(), ledger, c.uri, -1);
+                continue;
+            }
+
+            Uri uri = Uri.parse(c.uri);
+            boolean queued = ledger.enqueueManual(
+                eventSlug, c.uri, documentIdFor(uri), name, fileType, c.size, c.mtime
+            );
+            if (queued) enqueued++;
+            else skipped++;
+        }
+
+        if (enqueued > 0) {
+            // Tell an already-running user-initiated run to pick the rows up; otherwise
+            // start one. Order matters (flag first, THEN look at runActive) — it pairs with
+            // the check at the end of FolderSyncWorker.doWork().
+            SyncEvents.wakeManual();
+            if (!FolderSyncWorker.isRunActive() || !FolderSyncWorker.isRunUserInitiated()) {
+                SyncScheduler.runManual(getContext());
+            }
+            android.util.Log.i(FolderSyncWorker.TAG, "manual enqueue: event=" + eventSlug
+                + " enqueued=" + enqueued + " skipped=" + skipped + " rejected=" + rejected.size());
+        }
+        SyncEvents.changed();
+
+        return enqueueSummary(enqueued, skipped, rejected, false);
+    }
+
+    private static JSObject enqueueSummary(int enqueued, int skipped, List<?> rejected, boolean cancelled) {
+        JSArray rejectedArr = new JSArray();
+        for (Object r : rejected) {
+            String[] pair = (String[]) r;
+            JSObject o = new JSObject();
+            o.put("name", pair[0]);
+            o.put("reason", pair[1]);
+            rejectedArr.put(o);
+        }
+        JSObject result = new JSObject();
+        result.put("enqueued", enqueued);
+        result.put("skipped", skipped);
+        result.put("rejected", rejectedArr);
+        if (cancelled) result.put("cancelled", true);
+        return result;
     }
 
     /**
@@ -216,7 +559,11 @@ public class FolderSyncPlugin extends Plugin {
             call.reject("photoId is required");
             return;
         }
+        SyncLedger.Entry job = ledger().byPhotoId(photoId);
         ledger().clearFaceJob(photoId);
+        // A shared image's cached copy was kept for face detection (see
+        // FolderSyncWorker.processEntry); nothing reads it after this.
+        if (job != null && job.isManual()) ManualSource.releaseIfUnused(getContext(), ledger(), job.docUri, job.id);
         call.resolve();
     }
 
@@ -260,7 +607,9 @@ public class FolderSyncPlugin extends Plugin {
             if (photoId == null) continue;
             boolean deleted = false;
             SyncLedger.Entry entry = ledger.byPhotoId(photoId);
-            if (entry != null && entry.docUri != null) {
+            // Never delete a manual upload's source: it is the user's own pick (or a cache copy),
+            // not a file in a folder this device syncs.
+            if (entry != null && !entry.isManual() && entry.docUri != null) {
                 try {
                     deleted = DocumentsContract.deleteDocument(resolver, Uri.parse(entry.docUri));
                 } catch (Exception e) {

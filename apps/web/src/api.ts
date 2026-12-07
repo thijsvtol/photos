@@ -332,8 +332,10 @@ export const startUpload = async (
   blurPlaceholder?: string,
   isPreview: boolean = false,
   fileType?: string,
-  fileHash?: string
-): Promise<{ uploadId: string; key: string }> => {
+  fileHash?: string,
+  /** Ask the server to presign the first N part URLs in the same response. */
+  presignParts?: number
+): Promise<{ uploadId: string; key: string; directUpload?: boolean; urls?: Record<string, string> }> => {
   const response = await api.post(
     `/admin/events/${slug}/uploads/start`,
     { 
@@ -341,7 +343,7 @@ export const startUpload = async (
       iso, aperture, shutterSpeed, focalLength,
       cameraMake, cameraModel, lensModel,
       latitude, longitude, blurPlaceholder,
-      isPreview, fileType, fileHash
+      isPreview, fileType, fileHash, presignParts
     },
     { headers: getAdminHeaders(), timeout: START_UPLOAD_TIMEOUT_MS }
   );
@@ -355,7 +357,9 @@ export const uploadPart = async (
   partNumber: number,
   chunk: Blob,
   isPreview: boolean = false,
-  fileType?: string
+  fileType?: string,
+  onProgress?: (loaded: number) => void,
+  signal?: AbortSignal
 ): Promise<{ partNumber: number; etag: string }> => {
   const response = await api.put(
     `/admin/events/${slug}/uploads/${photoId}/parts/${partNumber}${isPreview ? '?preview=true' : ''}`,
@@ -371,9 +375,46 @@ export const uploadPart = async (
       // networks) hangs indefinitely instead of failing and letting the
       // existing chunk-retry logic kick in.
       timeout: CHUNK_UPLOAD_TIMEOUT_MS,
+      signal,
+      onUploadProgress: onProgress ? (e) => onProgress(e.loaded) : undefined,
     }
   );
   return response.data;
+};
+
+/** Presigned direct-to-R2 PUT URLs for more parts of an in-progress multipart upload.
+ *  Rejects with a 501 axios error when the server has direct upload disabled. */
+export const presignUploadParts = async (
+  slug: string,
+  photoId: string,
+  uploadId: string,
+  partNumbers: number[],
+  options: { fileType?: string; isPreview?: boolean } = {}
+): Promise<Record<string, string>> => {
+  const response = await api.post<{ urls: Record<string, string> }>(
+    `/admin/events/${slug}/uploads/${photoId}/presign`,
+    { uploadId, partNumbers, fileType: options.fileType, isPreview: options.isPreview },
+    { headers: getAdminHeaders(), timeout: START_UPLOAD_TIMEOUT_MS }
+  );
+  return response.data.urls;
+};
+
+/** Stores an image's downscaled JPEG preview in a single request (no multipart). */
+export const uploadPreviewImage = async (
+  slug: string,
+  photoId: string,
+  preview: Blob,
+  signal?: AbortSignal
+): Promise<void> => {
+  await api.put(
+    `/admin/events/${slug}/uploads/${photoId}/preview`,
+    preview,
+    {
+      headers: { ...getAdminHeaders(), 'Content-Type': 'image/jpeg' },
+      timeout: CHUNK_UPLOAD_TIMEOUT_MS,
+      signal,
+    }
+  );
 };
 
 export const completeUpload = async (
@@ -381,11 +422,12 @@ export const completeUpload = async (
   photoId: string,
   uploadId: string,
   parts: Array<{ partNumber: number; etag: string }>,
-  isPreview: boolean = false
+  isPreview: boolean = false,
+  fileHash?: string
 ): Promise<void> => {
   await api.post(
     `/admin/events/${slug}/uploads/${photoId}/complete${isPreview ? '?preview=true' : ''}`,
-    { uploadId, parts },
+    { uploadId, parts, fileHash },
     { headers: getAdminHeaders(), timeout: UPLOAD_COMPLETE_TIMEOUT_MS }
   );
 };

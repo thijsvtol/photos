@@ -191,13 +191,47 @@ npx cap open android
 
 ### Implementation
 
-See `src/services/backgroundSync.ts` for the sync logic:
+On Android, every upload — folder sync, files picked in the app, files shared into the app — goes
+through the native engine described under [Folder Sync](#folder-sync). The WebView never reads or
+uploads file bytes, so uploads no longer depend on it staying alive. `src/services/nativeUploads.ts`
+is the thin UI wrapper (pick/enqueue, status subscription, app-resume run request). On the web the
+page's `uploadManager` still handles uploads.
 
-1. Checks network connectivity
-2. Retrieves pending uploads from IndexedDB queue
-3. Uploads photos in chunks
-4. Shows notification on completion
-5. Handles errors and retries
+## Manual and shared uploads (Android)
+
+- **Upload button** (event gallery) opens a native multi-select document picker
+  (`FolderSync.pickAndEnqueue({ eventSlug })`): images, videos and camera RAW. Chosen files are
+  queued by URI (persistable read grants are taken so the job can run after the app is left) and an
+  immediate user-initiated run starts.
+- **Share to app** — `ShareHandlerPlugin` copies shared files into `cacheDir/shared`;
+  `ShareUpload.tsx` hands those `file://` URIs to `FolderSync.enqueueUploads({ eventSlug, files })`.
+  The engine deletes the cached copy after upload (shared images are kept until face detection has
+  read them).
+- Accepted types mirror the web uploader: JPEG, PNG, MP4/MOV (stored as `video/mp4`) and RAW
+  extensions (`raw/<ext>`); anything else is returned in `rejected`.
+- Manual rows are marked in the ledger with `tree_uri = "manual:"`. They run even when folder sync is
+  disabled or has no folders, ignore the Wi-Fi-only/battery rules (the user asked for them), are
+  never touched by `resetLedger`, and are uploaded before any folder backlog.
+- **Dedupe** uses the same SHA-256 + server `check-hashes` pre-check, but not the ledger's "already
+  uploaded" shortcut: re-picking a file the user deleted online uploads it again, while a photo that
+  is still in the album is skipped. Re-picking a file that is already queued/in flight is a no-op.
+- **Progress**: `getStatus().manual` (`pending/uploading/uploaded/duplicates/failed/total` plus the
+  current file and percent) and the `uploadsChanged` plugin event; the persistent notification shows
+  progress while the app is closed.
+
+## Upload speed
+
+- **Direct-to-R2**: `/uploads/start` is sent with `presignParts`; when the server answers
+  `directUpload: true`, parts are PUT straight to presigned R2 URLs (no auth headers) in 16 MiB parts
+  (grown in whole MiB to stay under 9000 parts). A 403 re-presigns that part once, then falls back to
+  the Worker-proxied `PUT .../parts/:n` (also used when the server has no direct upload or presign
+  answers 501, with the original 5 MB / 10–64 MB chunking).
+- **Parallel parts**: 4 parts of a file upload at once, each streaming from its own descriptor on the
+  content URI (flat memory). Resume state is the *set* of completed part numbers plus the part size
+  (`part_size` column), so out-of-order completion and resuming across direct/proxy changes are safe.
+- **Previews** are generated while parts upload and stored with one `PUT .../preview`.
+- **Concurrency**: up to 2 small images upload at once; large files and videos run alone. Transient
+  errors (IO, 5xx, 429) retry per part with backoff; offline gaps pause the run without burning retries.
 
 ## Folder Sync
 
@@ -226,7 +260,7 @@ WorkManager job. The web layer only stores configuration and hands it down.
 | `PhotosApiClient` | OkHttp client for the same `/uploads/*` endpoints the web app uses; part bodies stream off the `content://` URI |
 | `SyncLedger` | SQLite record of every file seen — both the dedupe history and the durable upload queue |
 | `SyncNotifier` | Progress + summary notifications, with a "Pause sync" action |
-| `FolderSyncPlugin` | Capacitor bridge: `configure`, `syncNow`, `getStatus`, `retryFailed`, `resetLedger`, face-job handoff |
+| `FolderSyncPlugin` | Capacitor bridge: `configure`, `syncNow`, `getStatus`, `retryFailed`, `resetLedger`, `pickAndEnqueue`, `enqueueUploads`, `uploadsChanged` event, face-job handoff |
 
 Why native: the previous JS implementation used `BackgroundTask.beforeExit`, a one-shot grant that
 was never re-registered, so it ran at most once per launch and never with the app swiped away.
@@ -239,7 +273,8 @@ service is and isn't used is a deliberate, load-bearing distinction — not an i
 **A foreground service (`dataSync`) is used only for work the user just asked for:**
 
 - tapping "Sync now", adding a folder, or retrying a quarantined file
-- manual file picks and share-to-app uploads (`UploadForegroundService`)
+- picking files in the app or sharing them into it (the run is expedited, and its continuations stay
+  user-initiated while the picked files are unfinished)
 
 **Scheduled work never takes one.** The periodic scan runs as an ordinary WorkManager job — no
 `setForeground()`, not expedited. Holding a `dataSync` foreground service on a timer is not
@@ -256,13 +291,12 @@ Both kinds of run show a progress notification, so sync is always visible; only 
 is `ongoing` (non-dismissible). Every progress notification names the concrete action ("Uploading
 photos to your library"), opens the app when tapped, and carries actions that genuinely stop the
 work — **Stop** (ends the current run, resume state preserved) and **Turn off** (disables background
-sync until re-enabled in settings); the manual-upload notification has **Cancel uploads**.
+sync until re-enabled in settings).
 
-Cancelling a manual upload crosses a process boundary: the notification action is handled natively
-by `UploadActionReceiver` while the upload loop runs in the WebView, which may not be alive. The
-receiver records a flag that the JS loop polls between files and between chunk batches via
-`ProgressNotification.consumeCancelRequest()`, then stops cleanly with each item's multipart resume
-state intact.
+Manual uploads use the same engine and notification, so **Stop** is handled the same way: natively by
+`SyncActionReceiver`, which cancels the run in flight (HTTP calls are aborted immediately); files keep
+their multipart resume state and no retry is burned. Stopped manual files stay queued and resume the
+next time the app is opened.
 
 **Play Console declaration.** The `dataSync` use case must be declared as *uploading the user's
 photos to their own server, initiated by the user* — not "Local Processing: Import Export", which is
@@ -400,7 +434,7 @@ apps/
 ├── web/                         # Web app (React + Vite)
 │   ├── src/
 │   │   ├── services/
-│   │   │   ├── backgroundSync.ts    # Manual/share upload background service
+│   │   │   ├── nativeUploads.ts     # UI wrapper over the native upload engine (Android)
 │   │   │   ├── folderSync.ts        # Folder sync configuration (engine is native)
 │   │   │   └── folderSyncPlugin.ts  # Bridge to the native sync engine
 │   │   ├── components/

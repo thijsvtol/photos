@@ -92,7 +92,9 @@ public class SafDirectoryPlugin extends Plugin {
             call.reject("uri parameter is required");
             return;
         }
-        if (!uri.startsWith("content://")) {
+        // content:// from the Storage Access Framework, or a cached share copy that the native
+        // upload engine keeps around until face detection has read it.
+        if (!uri.startsWith("content://") && !nl.thijsvtol.photos.sync.ManualSource.isCachedShare(getContext(), uri)) {
             call.reject("uri must be a content:// URI from Storage Access Framework");
             return;
         }

@@ -23,6 +23,10 @@ export const addToQueue = async (item: UploadQueueItem): Promise<void> => {
   await db.uploads.add(item);
 };
 
+export const addManyToQueue = async (items: UploadQueueItem[]): Promise<void> => {
+  await db.uploads.bulkAdd(items);
+};
+
 export const updateQueueItem = async (id: string, updates: Partial<UploadQueueItem>): Promise<void> => {
   await db.uploads.update(id, updates);
 };
