@@ -64,6 +64,7 @@ const PhotoDetail: React.FC = () => {
   const [savingPeopleTags, setSavingPeopleTags] = useState(false);
   const [peopleSearchQuery, setPeopleSearchQuery] = useState('');
   const [removingPersonId, setRemovingPersonId] = useState<number | null>(null);
+  const peopleSearchInputRef = useRef<HTMLInputElement>(null);
   // Custom video player state
   const videoRef = useRef<HTMLVideoElement>(null);
   const [videoPaused, setVideoPaused] = useState(false);
@@ -181,6 +182,12 @@ const PhotoDetail: React.FC = () => {
   const handlersAttachedRef = useRef<boolean>(false);
   const navigateNextRef = useRef<(() => void) | null>(null);
   const navigatePrevRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (showPeopleEditor) {
+      peopleSearchInputRef.current?.focus();
+    }
+  }, [showPeopleEditor]);
 
   // Fullscreen viewer overlay state
   const [showOverlay, setShowOverlay] = useState(true);
@@ -481,6 +488,17 @@ const PhotoDetail: React.FC = () => {
   // Keyboard navigation - using refs for stable event handlers
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         navigatePrevRef.current?.();
@@ -507,11 +525,15 @@ const PhotoDetail: React.FC = () => {
       if (e.key === 'f' || e.key === 'F') toggleFullscreen();
       if (e.key === 'i' || e.key === 'I') setShowInfoSheet(prev => !prev);
       if (e.key === '?' || e.key === 'h' || e.key === 'H') setShowKeyboardHelp(prev => !prev);
+      if ((e.key === 't' || e.key === 'T') && canEditMedia && !showPeopleEditor && !showKeyboardHelp) {
+        e.preventDefault();
+        void handleOpenPeopleEditor();
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, isFullscreen, closeOverlay, isSlideshow]);
+  }, [slug, isFullscreen, closeOverlay, isSlideshow, canEditMedia, showPeopleEditor, showKeyboardHelp, photo]);
 
   // Continuously monitor zoom state
   useEffect(() => {
@@ -2391,9 +2413,16 @@ const PhotoDetail: React.FC = () => {
             </div>
 
             <input
+              ref={peopleSearchInputRef}
               type="text"
               value={peopleSearchQuery}
               onChange={(e) => setPeopleSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleSavePeopleTags();
+                }
+              }}
               placeholder="Search people..."
               className="mb-3 w-full px-3 py-2 bg-gray-700 text-white rounded-lg text-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 shrink-0"
             />
@@ -2471,6 +2500,18 @@ const PhotoDetail: React.FC = () => {
                 <span className="text-gray-300">Show details</span>
                 <span className="bg-gray-700 px-3 py-1 rounded text-white font-mono">I</span>
               </div>
+              {canEditMedia && (
+                <>
+                  <div className="flex justify-between items-center">
+                    <span className="text-gray-300">Tag people</span>
+                    <span className="bg-gray-700 px-3 py-1 rounded text-white font-mono">T</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-gray-300">Save people tags</span>
+                    <span className="bg-gray-700 px-3 py-1 rounded text-white font-mono">ENTER</span>
+                  </div>
+                </>
+              )}
               <div className="flex justify-between items-center">
                 <span className="text-gray-300">Show this help</span>
                 <span className="bg-gray-700 px-3 py-1 rounded text-white font-mono">? or H</span>
