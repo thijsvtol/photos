@@ -837,16 +837,17 @@ export interface PhotoPerson {
  * photo into a single entry.
  */
 export async function getPhotoPeople(env: Env, photoId: string): Promise<PhotoPerson[]> {
+  // Keep the membership IDs outermost so SQLite seeks clusters instead of scanning them.
   const { results } = await env.DB
     .prepare(`
       SELECT DISTINCT pc.id, pc.name
-      FROM person_clusters pc
+      FROM (
+        SELECT person_id FROM photo_faces WHERE photo_id = ? AND person_id IS NOT NULL
+        UNION
+        SELECT person_id FROM photo_person_tags WHERE photo_id = ?
+      ) ids
+      CROSS JOIN person_clusters pc ON pc.id = ids.person_id
       WHERE pc.name IS NOT NULL
-        AND pc.id IN (
-          SELECT person_id FROM photo_faces WHERE photo_id = ? AND person_id IS NOT NULL
-          UNION
-          SELECT person_id FROM photo_person_tags WHERE photo_id = ?
-        )
       ORDER BY pc.name COLLATE NOCASE
     `)
     .bind(photoId, photoId)

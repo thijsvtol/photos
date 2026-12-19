@@ -23,7 +23,7 @@ vi.mock('../cookies', () => ({ hasEventSessionAccess: async () => passwordAccess
 
 import publicRoutes from '../routes/public';
 import peopleRoutes from '../routes/admin/people';
-import { getUnattachedPhotos } from '../faceClustering';
+import { getPhotoPeople, getUnattachedPhotos } from '../faceClustering';
 import { runAiEnrichment } from '../aiEnrichment';
 import { runStaleUploadCleanup, runUploadNotifications } from '../scheduled';
 
@@ -118,6 +118,22 @@ beforeEach(() => {
 afterEach(() => db.close());
 
 describe('D1 query results and indexed plans on a 12,000-photo library', () => {
+  it('looks up only named people attached to a photo rather than scanning clusters', async () => {
+    db.exec(`
+      INSERT INTO person_clusters(id,name) VALUES(100,'alpha'),(101,NULL),(102,'Beta');
+      INSERT INTO photo_faces(photo_id,person_id) VALUES('target',100),('target',100),('target',101);
+      INSERT INTO photo_person_tags VALUES('target',100),('target',102);
+    `);
+    expect(await getPhotoPeople(env, 'target')).toEqual([
+      { id: 100, name: 'alpha' },
+      { id: 102, name: 'Beta' },
+    ]);
+    const queryPlan = plan(queries.at(-1)!);
+    expect(queryPlan).toContain('SEARCH pc USING INTEGER PRIMARY KEY');
+    expect(queryPlan).not.toContain('SCAN pc');
+    expect(await getPhotoPeople(env, 'no-people')).toEqual([]);
+  });
+
   it('seeks one thumbnail per event, preserving featured ordering and video metadata', async () => {
     db.exec(`
       UPDATE photos SET is_featured=1,file_type='video/mp4',cache_version=7 WHERE id='p42';

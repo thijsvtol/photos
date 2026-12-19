@@ -58,6 +58,8 @@ Event thumbnails use an indexed top-one lookup per event instead of ranking
 every photo. People filters retain event access checks and combine detected
 faces with manual tags. Unattached-photo pagination uses indexed anti-lookups.
 People-list counts retain distinct-photo semantics across faces and tags.
+Photo-detail people lookup starts with the photo's face/tag memberships and
+seeks each matching cluster by primary key, avoiding a scan of all clusters.
 
 The web client shares only concurrent identical event/photo/people reads, not
 settled responses. Writes and authentication changes invalidate pending-read
